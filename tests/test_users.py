@@ -53,6 +53,7 @@ def test_accounts_lifecycle(app):
         assert meta["role"] == "viewer" and meta["user"] == "Иван"
         assert colleague.get("/api/admin/users").status_code == 403
         assert owner.get("/api/admin/users").json()["users"][0]["last_login"]
+        assert owner.get("/api/admin/users").json()["users"][0]["last_seen"]       # «был в программе»
 
         # promotion takes effect at once; password change ends the session
         assert owner.patch(f"/api/admin/users/{uid}", json={"role": "admin"}).status_code == 200
@@ -82,3 +83,15 @@ def test_login_attempt_limit_per_login(app):
         for _ in range(app_state_limit):
             login(c, "bad-password", "someone@mail.ru")
         assert login(c, "bad-password", "someone@mail.ru").status_code == 429
+
+
+def test_file_link_without_session_goes_to_login(app):
+    """25.11: an expired session on «Скачать» showed {"detail": …}; now the login page, then the file."""
+    with TestClient(app) as guest:
+        html = {"accept": "text/html,application/xhtml+xml"}
+        r = guest.get("/download/1", headers=html, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/login?next=%2Fdownload%2F1"
+        r = guest.get("/release/2/file/3?dl=1", headers=html, follow_redirects=False)
+        assert r.headers["location"] == "/login?next=%2Frelease%2F2%2Ffile%2F3%3Fdl%3D1"
+        assert guest.get("/api/documents", headers=html).status_code == 401      # the program's own requests: as before
+        assert guest.get("/download/1").status_code == 401                        # not a browser page

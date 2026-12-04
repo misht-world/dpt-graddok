@@ -109,10 +109,12 @@
       <span class="seg" id="terms-mode" role="group" aria-label="Вид">
         <button type="button" data-mode="gantt"><span class="mdi mdi-chart-timeline"></span>План-график</button>
         <button type="button" data-mode="matrix"><span class="mdi mdi-view-grid-outline"></span>Матрица</button>
+        <button type="button" data-mode="journal"><span class="mdi mdi-notebook-outline"></span>Журнал</button>
       </span>
       <select id="terms-project" aria-label="Проект"></select>
       <input class="search" type="text" id="terms-search" placeholder="Группа: часть названия, например «Далта»" autocomplete="off">
       <span class="spacer"></span>
+      <button id="terms-event" hidden><span class="mdi mdi-rhombus-outline"></span>Событие</button>
       <button class="primary" id="terms-new" hidden><span class="mdi mdi-plus"></span>Добавить отправку</button>
     </div>
     <div id="terms"></div>
@@ -120,7 +122,7 @@
 
   <div class="panel" id="view-remarks" role="tabpanel" hidden>
     <div class="rel-head">
-      <span class="sub">Листы ответов по проектам. Имя письма открывает письмо, строка — лист ответов. Новый лист — метка «Замечания» или «Отказ» у письма в «Письмах».</span>
+      <span class="sub">Листы ответов по проектам. Строка открывает лист ответов, значок PDF — само письмо. Новый лист — метка «Замечания» или «Отказ» у письма в «Письмах».</span>
     </div>
     <div id="remarks"></div>
   </div>
@@ -131,6 +133,7 @@
 <script src="/static/app.js"></script>
 <script src="/static/releases.js"></script>
 <script src="/static/terms.js"></script>
+<script src="/static/doc-edit.js"></script>
 <script src="/static/uploads.js"></script>
 <script src="/static/remarks-list.js"></script>
 </body>

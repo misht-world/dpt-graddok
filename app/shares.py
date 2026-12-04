@@ -214,18 +214,21 @@ def register_share_routes(api: FastAPI, state, require_admin, cookie_name: str, 
             return row["release_id"]
         raise HTTPException(404, "Файл не найден")
 
+    # «/<id>/<file name>»: the same file with its name in the address (25.11 — iPhone saves it as a PDF)
+    @api.get("/s/{token}/doc/{name}")
     @api.get("/s/{token}/doc")
-    def link_doc(token: str, dl: int = 0):
+    def link_doc(token: str, dl: int = 0, name: str = ""):
         row = active(token)
         if row["kind"] != "doc":
             raise HTTPException(404, "Файл не найден")
         return state.send_doc(row["target_id"], "attachment" if dl else "inline")
 
+    @api.get("/s/{token}/file/{file_id}/{name}")
     @api.get("/s/{token}/file/{file_id}")
-    def link_file(token: str, file_id: int, dl: int = 0):
+    def link_file(token: str, file_id: int, dl: int = 0, name: str = ""):
         row = active(token)
         rid = check_file(row, file_id)
-        return state.release_file_response(rid, file_id, dl=dl, role="viewer")
+        return state.release_file_response(rid, file_id, dl=dl, name="", role="viewer")
 
     @api.get("/s/{token}/zip")
     def link_zip(token: str):

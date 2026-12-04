@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS users (
     active     INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     last_login TEXT,
-    last_ip    TEXT
+    last_ip    TEXT,
+    last_seen  TEXT            -- was in the program (any page), noted at most once an hour
 );
 """
 
@@ -78,6 +79,8 @@ class Users:
         self._lock = lock
         with self._lock:
             self._conn.executescript(SCHEMA)
+            if "last_seen" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(users)")}:
+                self._conn.execute("ALTER TABLE users ADD COLUMN last_seen TEXT")
             self._conn.commit()
 
     @staticmethod
@@ -149,7 +152,13 @@ class Users:
 
     def touch(self, user_id: int, ip: str) -> None:
         with self._lock:
-            self._conn.execute("UPDATE users SET last_login=?, last_ip=? WHERE id=?", (_now(), ip, user_id))
+            now = _now()
+            self._conn.execute("UPDATE users SET last_login=?, last_ip=?, last_seen=? WHERE id=?", (now, ip, now, user_id))
+            self._conn.commit()
+
+    def seen(self, user_id: int) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE users SET last_seen=? WHERE id=?", (_now(), user_id))
             self._conn.commit()
 
     def session_tag(self, user: dict) -> str:

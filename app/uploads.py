@@ -193,7 +193,7 @@ def register_upload_routes(api: FastAPI, state, require_viewer, require_admin) -
             "doc_date": doc_date or None, "sha256": sha,
         }
         doc_id = state.store.add_upload(doc)
-        return {"id": doc_id, "folder": folder_hint(project["project_key"], doc["stage"])}
+        return {"id": doc_id, "file_name": doc["file_name"], "folder": folder_hint(project["project_key"], doc["stage"])}
 
     @api.post("/api/admin/uploads/{doc_id}/merge")
     def merge(doc_id: int, payload: dict, role: str = Depends(require_admin)):

@@ -21,7 +21,7 @@ function resolveDuplicate(d) {
   const m = modal('Возможно, это тот же документ');
   m.body.append(el('p', { class: 'hint', text: 'Загруженный вручную документ похож на найденный на ПК: тот же проект, этап, комитет и решение, близкая дата. Содержимое файлов разное.' }));
   m.body.append(el('div', {}, [el('span', { class: 'k', text: 'Загружен вручную: ' }),
-    el('a', { href: '/file/' + d.id, target: '_blank', rel: 'noopener', text: d.file_name })]));
+    el('a', { href: named('/file/' + d.id, d.file_name), target: '_blank', rel: 'noopener', text: d.file_name })]));
   for (const s of d.similar) {
     const same = el('button', { class: 'primary', type: 'button' }, [el('span', { class: 'mdi mdi-merge' }), 'Это тот же документ']);
     same.addEventListener('click', async () => {
@@ -30,7 +30,7 @@ function resolveDuplicate(d) {
       m.back.remove(); load();
     });
     m.body.append(el('div', { class: 'modal-foot' }, [
-      el('span', {}, ['На ПК: ', el('a', { href: '/file/' + s.id, target: '_blank', rel: 'noopener', text: s.file_name })]),
+      el('span', {}, ['На ПК: ', el('a', { href: named('/file/' + s.id, s.file_name), target: '_blank', rel: 'noopener', text: s.file_name })]),
       el('span', { class: 'spacer' }), same]));
   }
   const distinct = el('button', { type: 'button', text: 'Разные документы — оставить оба' });
@@ -133,7 +133,7 @@ function openUpload() {
         el('b', { text: 'Загружено.' }), ' Не забудьте сохранить файл на Диск',
         res.folder ? [' — в папку:', el('br'), el('code', { text: res.folder })] : ' — в папку согласований проекта.',
       ].flat()), el('div', { class: 'modal-foot' }, [
-        el('a', { class: 'btn', href: '/download/' + res.id }, [el('span', { class: 'mdi mdi-download' }), 'Скачать файл']),
+        el('a', { class: 'btn', href: named('/download/' + res.id, res.file_name) }, [el('span', { class: 'mdi mdi-download' }), 'Скачать файл']),
         el('span', { class: 'spacer' }),
         (() => { const b = el('button', { class: 'primary', type: 'button', text: 'Готово' }); b.addEventListener('click', () => m.back.remove()); return b; })(),
       ]));

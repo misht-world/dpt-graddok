@@ -75,7 +75,7 @@ async function main() {
     document.title = d.file_name + ' — ГРАДДОК';
     box.append(el('h2', { class: 'share-name', text: d.file_name }),
       el('p', { class: 'sub', text: [d.project, d.org, d.decision, d.stage ? d.stage + ' этап' : '', fmtDate(d.date), size(d.size)].filter(Boolean).join(' · ') }),
-      fileActions('/s/' + token + '/doc', d.file_name), until);
+      fileActions('/s/' + token + '/doc/' + encodeURIComponent(d.file_name), d.file_name), until);
     return;
   }
   const r = data.release;
@@ -86,7 +86,7 @@ async function main() {
     document.title = name + ' — ГРАДДОК';
     box.append(el('h2', { class: 'share-name', text: name }),
       el('p', { class: 'sub', text: ['Выпуск ' + title, fmtDate(r.released_at), size(f.size)].filter(Boolean).join(' · ') }),
-      fileActions(`/s/${token}/file/${f.id}`, name), until);
+      fileActions(`/s/${token}/file/${f.id}/` + encodeURIComponent(name), name), until);
     return;
   }
   document.title = title + ' — ГРАДДОК';
@@ -109,7 +109,7 @@ async function main() {
     list.append(el('div', { class: 'share-file' + (folder ? ' nested' : '') }, [
       el('span', { class: 'share-fname', text: name, title: f.rel_path }),
       el('span', { class: 'sub share-size', text: size(f.size) }),
-      fileActions(`/s/${token}/file/${f.id}`, name)]));
+      fileActions(`/s/${token}/file/${f.id}/` + encodeURIComponent(name), name)]));
   }
   box.append(list);
 }

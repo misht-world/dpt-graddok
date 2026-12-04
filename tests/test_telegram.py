@@ -33,6 +33,6 @@ def test_message_after_publish(tmp_path, monkeypatch):
             break
         time.sleep(0.05)
     assert len(sent) == 1
-    assert "ГРАДДОК — новые письма" in sent[0] and "Замечания КТ.pdf" in sent[0]
+    assert sent[0].startswith("Новые письма") and "ГРАДДОК" not in sent[0].split(chr(10))[0] and "Замечания КТ.pdf" in sent[0]
     assert sent[0].rstrip().endswith("https://graddok.example.ts.net")
     assert app.telegram.pending().empty

@@ -42,7 +42,9 @@ form.addEventListener('submit', async (e) => {
     body.append('login', document.getElementById('login').value.trim());
     const res = await fetch('/api/login', { method: 'POST', body });
     if (res.ok) {
-      location.href = '/';
+      // back to where the person was going (a file link), only within this site
+      const next = new URLSearchParams(location.search).get('next') || '/';
+      location.href = next.startsWith('/') && !next.startsWith('//') ? next : '/';
       return;
     }
     const data = await res.json().catch(() => ({}));

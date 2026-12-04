@@ -3,7 +3,18 @@
 const MOBILE_QUERY = window.matchMedia('(max-width: 760px)');
 const WIDTHS_KEY = 'graddok.columnWidths.v3';
 
-const fileHref = (d) => '/file/' + d.id;
+// file addresses end with the file's name: a phone (iPhone) then saves it as a PDF with that name (25.11)
+const named = (url, fileName) => url + '/' + encodeURIComponent(String(fileName || 'file').split('/').pop());
+// a letter's name with the day it came into ГРАДДОК: «…_20261112.pdf» (as the server names it)
+function letterName(d) {
+  const day = String(d.uploaded_at || d.first_seen_at || '').slice(0, 10).replace(/-/g, '');
+  const name = d.file_name || 'документ.pdf';
+  if (!/^\d{8}$/.test(day)) return name;
+  const i = name.lastIndexOf('.');
+  const stem = i > 0 ? name.slice(0, i) : name, ext = i > 0 ? name.slice(i) : '';
+  return stem.endsWith('_' + day) ? name : `${stem}_${day}${ext}`;
+}
+const fileHref = (d) => named('/file/' + d.id, letterName(d));
 
 const state = {
   docs: [],
@@ -554,9 +565,11 @@ function renderTable(docs) {
                [el('span', { class: 'mdi mdi-eye-outline' }), el('span', { class: 'lbl', text: 'Открыть' })]),
             el('a', {
               class: 'btn icon-btn', title: 'Скачать',
-              href: '/download/' + d.id,
+              href: named('/download/' + d.id, letterName(d)),
             }, [el('span', { class: 'mdi mdi-download' }), el('span', { class: 'lbl', text: 'Скачать' })]),
             canMark() && window.shareButton ? shareButton('doc', d.id) : null,
+            canMark() && window.tgButton ? tgButton('doc', d.id) : null,
+            canAnswer() && window.docEditButton ? docEditButton(d) : null,
           ]),
     ]);
     actCell.classList.add('act');
@@ -565,7 +578,8 @@ function renderTable(docs) {
     // One muted detail next to the file name: the row stays one line high.
     const docSub = [
       d.subfolder,
-      d.doc_date ? 'в имени ' + fmtDate(d.doc_date) : null,
+      d.doc_date && !d.manual ? 'в имени ' + fmtDate(d.doc_date) : null,
+      d.manual ? 'исправлено вручную' : null,
       d.note ? 'прим. ' + d.note : null,
     ].filter(Boolean).join(' · ');
     const docCell = cell('Документ', [
@@ -584,11 +598,15 @@ function renderTable(docs) {
 
     const seen = d.first_seen_at ? 'В каталоге с ' + fmtDate(d.first_seen_at) : '';
     tr.appendChild(cell('Дата', [
-      el('div', { text: fmtDate(d.uploaded && d.doc_date ? d.doc_date : d.mtime), title: seen }),
+      el('div', { text: fmtDate((d.uploaded || d.manual) && d.doc_date ? d.doc_date : d.mtime), title: seen }),
       newMark(d, seen),
     ], { nowrap: true }));
 
-    tr.appendChild(cell('Решение', [decisionBadge(d)]));
+    // «Заявление» went out (01.12): with which release, or a request
+    const out = d.outgoing;
+    tr.appendChild(cell('Решение', [decisionBadge(d), out ? el('div', { class: 'sub',
+      text: out.release_id ? 'ушло с выпуском ' + fmtDate(out.released_at) : 'ушло · запрос',
+      title: out.release_id ? (out.release_title || '') : 'Заявление без выпуска: запрос в комитет' }) : null]));
 
     tr.appendChild(cell('Проект', [
       el('div', { class: 'proj' }, [

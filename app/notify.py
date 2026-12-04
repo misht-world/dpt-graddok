@@ -115,7 +115,7 @@ def build_message(pending: Pending, link: str) -> str:
     counts = pending.counts()
     only_new = counts["new"] == len(pending.items)
     lines = [
-        "ГРАДДОК — " + ("новые письма" if only_new else "изменения в письмах"),
+        "Новые письма" if only_new else "Изменения в письмах",
         "",
     ]
 

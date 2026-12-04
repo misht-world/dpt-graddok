@@ -72,6 +72,35 @@
     </div>
 
     <div class="card">
+      <h2>Рассылка в Телеграм по проектам</h2>
+      <p class="hint">
+        Кому что отправлять: новые письма проекта приходят файлом (больше 50 МБ — ссылкой на 30 дней с пометкой),
+        новые выпуски — ссылкой на 30 дней. Отправляется после «Актуализировать» и регистрации выпуска, каждое —
+        один раз; кнопка «В Телеграм» у письма или выпуска отправляет вручную. Чат — человек или группа, где есть бот
+        <b id="fd-bot">ГРАДДОКа</b>. Чаты, куда уже приходят общие сообщения ГРАДДОКа, «Найти чаты» показывает всегда.
+        Новая группа: добавьте туда бота и напишите сообщение <b>с упоминанием бота</b> (обычные сообщения группы бот не видит);
+        человек — пусть напишет боту сам. Затем «Найти чаты».
+      </p>
+      <div class="panel" style="border-radius:8px; box-shadow:none; overflow-x:auto">
+        <table class="users-table">
+          <thead><tr>
+            <th class="plain">Проект</th><th class="plain">Чат</th><th class="plain">Письма</th><th class="plain">Выпуски</th>
+            <th class="plain">Последняя отправка</th><th class="plain"></th>
+          </tr></thead>
+          <tbody id="feeds"></tbody>
+        </table>
+      </div>
+      <div class="po-form">
+        <select id="fd-project" aria-label="Проект"></select>
+        <select id="fd-chat" aria-label="Чат"><option value="">— сначала «Найти чаты» —</option></select>
+        <button id="fd-find" type="button"><span class="mdi mdi-magnify"></span>Найти чаты</button>
+        <input id="fd-chat-id" type="text" placeholder="или номер чата" autocomplete="off" style="width:140px">
+        <button class="primary" id="fd-add" type="button">Добавить</button>
+      </div>
+      <p class="sub" id="fd-note"></p>
+    </div>
+
+    <div class="card">
       <h2>Ссылки для посторонних</h2>
       <p class="hint">
         Кнопка «Поделиться» у письма, выпуска или файла выпуска даёт ссылку на 30 дней. Без входа по ней видно
@@ -101,7 +130,7 @@
         <table class="users-table">
           <thead><tr>
             <th class="plain">Имя</th><th class="plain">E-mail</th><th class="plain">Роль</th>
-            <th class="plain">Последний вход</th><th class="plain"></th>
+            <th class="plain">Был в программе</th><th class="plain"></th>
           </tr></thead>
           <tbody id="users"></tbody>
         </table>
@@ -458,12 +487,34 @@ async function poll() {
 
 // ------------------------------------------------------------- события
 
+// while «Актуализировать» runs: the step and «N из M» every second (26.11)
+function watchPublish() {
+  const t0 = Date.now();
+  let stop = false;
+  const tick = async () => {
+    if (stop) return;
+    try {
+      const p = await api('/api/admin/publish/progress');
+      if (!stop && p.running) {
+        const sec = Math.round((Date.now() - t0) / 1000);
+        $('publish-result').textContent = (p.step || 'Обновляю') + '…'
+          + (p.total ? ` ${p.done} из ${p.total}` : '') + (p.file ? ` · ${p.file}` : '') + ` (${sec} с)`;
+      }
+    } catch (e) { /* the next tick */ }
+    if (!stop) setTimeout(tick, 1000);
+  };
+  setTimeout(tick, 400);
+  return () => { stop = true; };
+}
+
 $('publish').addEventListener('click', async () => {
   const btn = $('publish');
   btn.disabled = true;
-  $('publish-result').textContent = 'Сканирую папки…';
+  $('publish-result').textContent = 'Начинаю…';
+  const stopWatch = watchPublish();
   try {
     const data = await api('/api/admin/publish', { method: 'POST' });
+    stopWatch();
     const parts = [];
     if (data.reindexed) {
       parts.push(`Каталог обновлён: всего ${data.files_total}, новых ${data.files_new},`
@@ -473,6 +524,7 @@ $('publish').addEventListener('click', async () => {
     }
     $('publish-result').textContent = parts.join(' ');
   } catch (err) {
+    stopWatch();
     $('publish-result').textContent = 'Ошибка: ' + err.message;
   } finally {
     btn.disabled = false;
@@ -845,7 +897,8 @@ function renderUsers(list, me) {
       el('td', { text: (u.name || '—') + (self ? ' (вы)' : '') }),
       el('td', { text: u.login }),
       el('td', {}, [role]),
-      el('td', { class: 'sub', text: u.active ? (u.last_login ? fmtDateTime(u.last_login) + (u.last_ip ? ' · ' + u.last_ip : '') : 'не входил') : 'отключён' }),
+      el('td', { class: 'sub', text: u.active ? (u.last_seen ? fmtDateTime(u.last_seen) : 'ещё не был') : 'отключён',
+        title: 'Когда человек был в программе (отмечается не чаще раза в час)' }),
       el('td', { class: 'user-acts' }, [pw, toggle, del]),
     ]));
   }
@@ -945,6 +998,81 @@ async function refreshShares() {
   try { renderShares((await api('/api/admin/shares')).shares); } catch (e) { /* не критично */ }
 }
 refreshShares();
+
+// ------------------------------------------------------------- рассылка
+
+const fd = { data: null, chats: [] };
+
+async function fdCall(url, method, body) {
+  try {
+    fd.data = await api(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    renderFeeds();
+    return true;
+  } catch (err) { $('fd-note').textContent = 'Ошибка: ' + err.message; return false; }
+}
+
+function renderFeeds() {
+  const box = $('feeds');
+  box.textContent = '';
+  const titles = new Map(fd.data.projects.map((p) => [p.folder, p.title]));
+  const sel = $('fd-project');
+  if (!sel.children.length) for (const p of fd.data.projects) sel.appendChild(el('option', { value: p.folder, text: p.title || p.folder }));
+  if (!fd.data.ready) $('fd-note').textContent = 'Телеграм не настроен: на сервере нет токена бота.';
+  if (!fd.data.feeds.length) {
+    box.appendChild(el('tr', {}, [el('td', { colspan: '6', class: 'sub', text: 'Получателей пока нет.' })]));
+    return;
+  }
+  for (const f of fd.data.feeds) {
+    const letters = el('input', { type: 'checkbox', title: 'Новые письма проекта' });
+    letters.checked = !!f.letters;
+    letters.addEventListener('change', () => fdCall('/api/admin/feeds/' + f.id, 'PATCH', { letters: letters.checked }));
+    const kinds = el('select', { 'aria-label': 'Какие письма' }, [el('option', { value: 'all', text: 'все' }),
+      el('option', { value: 'decisions', text: 'только решения' })]);
+    kinds.value = f.kinds;
+    kinds.addEventListener('change', () => fdCall('/api/admin/feeds/' + f.id, 'PATCH', { kinds: kinds.value }));
+    const rel = el('input', { type: 'checkbox', title: 'Новые выпуски проекта (ссылкой)' });
+    rel.checked = !!f.releases;
+    rel.addEventListener('change', () => fdCall('/api/admin/feeds/' + f.id, 'PATCH', { releases: rel.checked }));
+    const test = el('button', { type: 'button', text: 'Проверить' });
+    test.addEventListener('click', async () => { if (await fdCall(`/api/admin/feeds/${f.id}/test`, 'POST')) $('fd-note').textContent = 'Пробное сообщение отправлено.'; });
+    const del = el('button', { type: 'button', class: 'icon-btn', title: 'Убрать получателя', 'aria-label': 'Убрать получателя' },
+      [el('span', { class: 'mdi mdi-delete-outline' })]);
+    del.addEventListener('click', () => { if (confirm('Убрать этот чат из рассылки по проекту?')) fdCall('/api/admin/feeds/' + f.id, 'DELETE'); });
+    box.appendChild(el('tr', {}, [
+      el('td', { text: titles.get(f.project_folder) || f.project_folder }),
+      el('td', {}, [el('div', { text: f.title || f.chat_id }), el('div', { class: 'sub', text: f.chat_id })]),
+      el('td', { class: 'nowrap' }, [letters, ' ', kinds]),
+      el('td', {}, [rel]),
+      el('td', { class: 'sub' }, [f.last_sent ? fmtDateTime(f.last_sent) : '—',
+        f.last_error ? el('div', { class: 'fd-err', text: f.last_error }) : null]),
+      el('td', { class: 'user-acts' }, [test, del]),
+    ]));
+  }
+}
+
+$('fd-find').addEventListener('click', async () => {
+  try {
+    fd.chats = (await api('/api/admin/feeds/chats')).chats;
+    const sel = $('fd-chat');
+    sel.textContent = '';
+    sel.appendChild(el('option', { value: '', text: fd.chats.length ? '— выберите чат —' : '— чатов не найдено —' }));
+    for (const c of fd.chats) sel.appendChild(el('option', { value: c.chat_id, text: `${c.title} (${c.type})` }));
+    $('fd-note').textContent = fd.chats.length ? `Найдено чатов: ${fd.chats.length}.`
+      : 'Не найдено. Добавьте бота в группу и напишите там сообщение с упоминанием бота (например, «@имя_бота привет») — '
+        + 'обычные сообщения группы бот не видит. Телеграм помнит это около суток. Затем снова «Найти чаты».';
+  } catch (err) { $('fd-note').textContent = 'Ошибка: ' + err.message; }
+});
+
+$('fd-add').addEventListener('click', async () => {
+  const chat = $('fd-chat').value || $('fd-chat-id').value.trim();
+  const found = fd.chats.find((c) => c.chat_id === chat);
+  if (await fdCall('/api/admin/feeds', 'POST', { project_folder: $('fd-project').value, chat_id: chat, title: found ? found.title : '' })) {
+    $('fd-chat-id').value = '';
+    $('fd-note').textContent = 'Добавлено. Нажмите «Проверить», чтобы в чат пришло пробное сообщение.';
+  }
+});
+
+(async () => { try { fd.data = await api('/api/admin/feeds'); renderFeeds(); } catch (e) { /* не критично */ } })();
 
 refresh();
 setInterval(poll, 5000);

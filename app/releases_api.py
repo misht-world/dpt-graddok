@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from .applications import is_application, parse_application
 from .config import CUSTOMER
+from .store import dated_name
 from .sendings_api import register_sending_routes
 from .releases import (
     BlobStore, Registrar, ReleaseStore, copy_tree_size, list_release_files, nest_folders, parse_snapshot_name,
@@ -59,6 +60,8 @@ def register_release_routes(api: FastAPI, state, require_viewer, require_admin, 
     def after_copy(release_id: int) -> None:
         read_applications(release_id)
         state.make_sendings(release_id)
+        if getattr(state, "mailer", None):            # a link to the project's Telegram chats (once)
+            state.mailer.release_ready(release_id)
 
     registrar = Registrar(store, blobs, after_copy)
     state.releases = store
@@ -207,6 +210,10 @@ def register_release_routes(api: FastAPI, state, require_viewer, require_admin, 
         if sendings:
             for snd in sendings.for_release(release_id):
                 sendings.delete(snd["id"])
+        events = getattr(state, "events", None)
+        if events:                                   # «передали Заказчику» goes with its release (01.12)
+            for e in events.for_release(release_id):
+                events.delete(e["id"])
         store.delete(release_id)
         # copies no other release or catalog document needs are deleted from the server
         freed = sum(1 for sha in shas if state.purge_blob(sha))
@@ -246,8 +253,10 @@ def register_release_routes(api: FastAPI, state, require_viewer, require_admin, 
             raise HTTPException(410, "Копия файла отсутствует в хранилище")
         return f, path
 
+    # «/<id>/<file name>»: the same file with its name in the address (25.11 — iPhone saves it as a PDF)
+    @api.get("/release/{release_id}/file/{file_id}/{name}")
     @api.get("/release/{release_id}/file/{file_id}")
-    def release_file(release_id: int, file_id: int, dl: int = 0, role: str = Depends(require_viewer)):
+    def release_file(release_id: int, file_id: int, dl: int = 0, name: str = "", role: str = Depends(require_viewer)):
         f, path = blob_file(release_id, file_id)
         name = f["rel_path"].rsplit("/", 1)[-1]
         media = mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -271,6 +280,8 @@ def register_release_routes(api: FastAPI, state, require_viewer, require_admin, 
         if not files:
             raise HTTPException(404, "В этой папке нет файлов")
         top = r["title"] if not prefix else prefix.rsplit("/", 1)[-1]
+        # the whole release: the archive's name ends with the day it was registered (25.11)
+        archive = top if prefix else dated_name(top, r.get("created_at"))
         entries = []
         for f in files:
             rel = f["rel_path"][len(prefix) + 1:] if prefix else f["rel_path"]
@@ -284,7 +295,7 @@ def register_release_routes(api: FastAPI, state, require_viewer, require_admin, 
             entries = [(f"{top}/{rel}", path, mtime) for rel, path, mtime in entries]
         return StreamingResponse(
             stream_zip(entries), media_type="application/zip",
-            headers={"Content-Disposition": _disposition("attachment", top + ".zip")},
+            headers={"Content-Disposition": _disposition("attachment", archive + ".zip")},
         )
 
     # share links (app/shares.py) give the same files to people without an account

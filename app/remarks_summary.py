@@ -13,7 +13,7 @@ from __future__ import annotations
 import io
 import logging
 
-from .remarks import REPEAT_RATIO, STATUSES, _ddmmyyyy, similarity
+from .remarks import REPEAT_RATIO, STATUSES, _ddmmyyyy, add_pictures, answer_text, similarity
 
 log = logging.getLogger("remarks")
 
@@ -65,7 +65,7 @@ def build_summary(sheets: list[dict]) -> dict:
                 if r >= REPEAT_RATIO and (best is None or r > best[0]):
                     best = (r, g)
             member = {"letter": li, "pos": it.get("pos"), "remark": text, "status": it.get("status") or "work",
-                      "answer": it.get("answer") or "", "note": it.get("note") or "",
+                      "answer": answer_text(it), "note": it.get("note") or "",
                       "answer_images": it.get("answer_images") or [], "note_images": it.get("note_images") or []}
             if best:
                 best[1]["members"].append(member)
@@ -97,7 +97,9 @@ def build_summary(sheets: list[dict]) -> dict:
                 orgs.append(lab)
         rows.append({"remark": members[-1]["remark"], "who": orgs, "answer": answer, "answer_images": answer_images,
                      "note": note, "note_images": note_images,
-                     "done": all(m["status"] != "work" for m in members), "cells": cells,
+                     "done": all(m["status"] in ("done", "disagree") for m in members),
+                     "todo": any(m["status"] == "todo" for m in members), "cells": cells,
+                     "members": [{"letter": m["letter"], "pos": m["pos"]} for m in members],
                      "first": min(m["letter"] for m in members)})
     rows.sort(key=lambda r: r["first"])
     for r in rows:
@@ -161,13 +163,7 @@ def build_summary_word(summary: dict, mode: str, with_notes: bool, blob_path) ->
         cell.text = text or ""
         for r in cell.paragraphs[0].runs:
             r.font.name = "Cambria"
-        for img in images or []:
-            path = blob_path(img.get("sha", ""))
-            if path:
-                try:
-                    cell.add_paragraph().add_run().add_picture(io.BytesIO(path.read_bytes()), width=Cm(max(1.0, width - 0.4)))  # stream: blobs have no extension
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("картинка %s не вставлена: %s", img.get("sha"), exc)
+        add_pictures(cell, images, width, blob_path)
 
     for idx, row in enumerate(summary["rows"], 1):
         tr = table.add_row()

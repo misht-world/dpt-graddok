@@ -121,7 +121,7 @@ function applicationsBlock(r) {
   for (const a of apps) {
     const stale = isStale(a, r.released_at);
     const head = el('div', { class: 'app-head' }, [
-      a.file_id ? iconLink('mdi-eye-outline', 'Открыть заявление', `/release/${r.id}/file/${a.file_id}`, { target: '_blank', rel: 'noopener' }) : null,
+      a.file_id ? iconLink('mdi-eye-outline', 'Открыть заявление', named(`/release/${r.id}/file/${a.file_id}`, a.file_name || 'Заявление.pdf'), { target: '_blank', rel: 'noopener' }) : null,
       el('b', { text: a.number ? 'Заявление № ' + a.number : a.file }),
       el('span', { class: 'sub', text: serviceText(a.service) }),
       stale ? el('span', { class: 'badge warn', text: 'возможно, старое', title: 'Подано намного раньше даты выпуска — может быть, осталось от прошлой отправки' }) : null,
@@ -147,7 +147,7 @@ const VIEWER_EXT = /\.(docx|xlsx|xlsm|xls|csv)$/i;
 
 function viewLink(releaseId, f) {
   const name = f.rel_path.split('/').pop();
-  const src = `/release/${releaseId}/file/${f.id}`;
+  const src = named(`/release/${releaseId}/file/${f.id}`, f.rel_path);
   if (INLINE_EXT.test(name)) return iconLink('mdi-eye-outline', 'Открыть', src, { target: '_blank', rel: 'noopener' });
   if (VIEWER_EXT.test(name)) {
     return iconLink('mdi-eye-outline', 'Посмотреть (Word и Excel — в упрощённом виде)',
@@ -212,13 +212,32 @@ function renderList() {
     reset.addEventListener('click', (e) => { e.preventDefault(); for (const s of Object.values(relFilters)) s.clear(); renderList(); });
     crumbs.append(el('span', { class: 'sub', text: `  · показано ${shown.length} · ` }), reset);
   }
+  // «Списком» — newest first, as before; «По проектам» — a heading per project
+  const byProject = (readStore('graddok.releasesView') || 'list') === 'project';
+  const seg = el('span', { class: 'seg rel-view', role: 'group', 'aria-label': 'Вид' }, [['list', 'Списком'], ['project', 'По проектам']].map(([k, t]) => {
+    const b = el('button', { type: 'button', 'aria-pressed': (byProject ? 'project' : 'list') === k ? 'true' : 'false', text: t });
+    b.addEventListener('click', () => { writeStore('graddok.releasesView', k); renderList(); });
+    return b;
+  }));
+  crumbs.append(seg);
+  const rows = byProject
+    ? [...shown].sort((a, b) => projectText(a).localeCompare(projectText(b), 'ru') || (b.released_at || '').localeCompare(a.released_at || ''))
+    : shown;
   const table = el('table', { class: 'rel-table' });
   table.appendChild(el('thead', {}, [el('tr', {}, [
     el('th', { class: 'plain act' }), relHead('project'), relHead('org'), relHead('stage'), relHead('month'),
     el('th', { class: 'plain num', text: 'Файлов' }), el('th', { class: 'plain num', text: 'Объём' }),
   ])]));
   const tbody = el('tbody');
-  for (const r of shown) {
+  let group = null;
+  for (const r of rows) {
+    if (byProject && projectText(r) !== group) {
+      group = projectText(r);
+      const same = rows.filter((x) => projectText(x) === group);
+      tbody.appendChild(el('tr', { class: 'rel-group' }, [el('td', { colspan: '7' }, [el('b', { text: group }),
+        el('span', { class: 'sub', text: `  ${same.length} ${plural(same.length, 'выпуск', 'выпуска', 'выпусков')} · `
+          + sizeText(same.reduce((a, x) => a + (x.size_total || 0), 0)) })])]));
+    }
     const open = el('button', { class: 'icon-btn', type: 'button', title: 'Открыть выпуск' },
                     [el('span', { class: 'mdi mdi-folder-open-outline' })]);
     open.addEventListener('click', () => openRelease(r.id));
@@ -328,7 +347,7 @@ function renderRelease() {
       });
       tools.append(again);
     }
-    tools.append(shareButton('release', r.id, null, 'Поделиться'));
+    tools.append(shareButton('release', r.id, null, 'Поделиться'), tgButton('release', r.id, 'В Телеграм'));
     const edit = el('button', { type: 'button' }, [el('span', { class: 'mdi mdi-pencil-outline' }), 'Изменить']);
     edit.addEventListener('click', () => openEditor(r));
     const del = el('button', { class: 'danger', type: 'button' }, [el('span', { class: 'mdi mdi-delete-outline' }), 'Удалить выпуск']);
@@ -383,7 +402,7 @@ function renderRelease() {
       tbody.appendChild(el('tr', { 'data-path': f.rel_path }, [
         el('td', { class: 'act' }, [el('div', { class: 'actions' }, [
           // download first: it lines up with the folder archive button above
-          iconLink('mdi-download', 'Скачать', `/release/${r.id}/file/${f.id}?dl=1`),
+          iconLink('mdi-download', 'Скачать', named(`/release/${r.id}/file/${f.id}`, f.rel_path) + '?dl=1'),
           viewLink(r.id, f) || el('span', { class: 'icon-btn icon-gap', title: 'Этот тип файла только скачивается' }),
           canMark() ? shareButton('rfile', f.id, r.id) : null,
         ])]),
@@ -437,7 +456,7 @@ function openCompare(r, others) {
     ]),
     out,
   );
-  const fileLink = (rid, f, text) => el('a', { href: `/release/${rid}/file/${f.id}`, target: '_blank', rel: 'noopener', text: text || f.rel_path });
+  const fileLink = (rid, f, text) => el('a', { href: named(`/release/${rid}/file/${f.id}`, f.rel_path), target: '_blank', rel: 'noopener', text: text || f.rel_path });
   const section = (title, cls, items, render) => {
     if (!items.length) return null;
     const list = el('div', { class: 'cmp-list' }, items.map(render));
@@ -508,6 +527,23 @@ async function shareDialog(kind, id, releaseId = null) {
   input.select();
 }
 
+// «В Телеграм»: send a letter (as a file) or a release (as a link) to the project's chats now
+function tgButton(kind, id, text = '') {
+  const b = el('button', { type: 'button', class: text ? '' : 'icon-btn', title: 'Отправить в Телеграм-чаты проекта', 'aria-label': 'В Телеграм' },
+    [el('span', { class: 'mdi mdi-send-outline' }), text || null]);
+  b.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!confirm(kind === 'doc' ? 'Отправить письмо в Телеграм-чаты проекта?' : 'Отправить ссылку на выпуск в Телеграм-чаты проекта?')) return;
+    b.disabled = true;
+    try {
+      const r = await api('/api/admin/feeds/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, id }) });
+      alert(`Отправлено в чатов: ${r.sent}` + (r.errors.length ? '\nНе ушло: ' + r.errors.join('; ') : ''));
+    } catch (err) { alert(err.message); }
+    b.disabled = false;
+  });
+  return b;
+}
+
 function shareButton(kind, id, releaseId = null, text = '') {
   const b = el('button', { type: 'button', class: text ? '' : 'icon-btn', title: 'Поделиться ссылкой', 'aria-label': 'Поделиться ссылкой' },
     [el('span', { class: 'mdi mdi-share-variant-outline' }), text || null]);
@@ -523,7 +559,7 @@ function modal(title) {
   const body = el('div', { class: 'modal-body' });
   box.append(el('div', { class: 'modal-head' }, [el('b', { text: title }), el('span', { class: 'spacer' }), close]), body);
   back.appendChild(box);
-  back.addEventListener('click', (e) => { if (e.target === back) back.remove(); });
+  // a click beside the card does not close it: only «Сохранить», «Отмена» or the cross (owner, 01.12)
   document.body.appendChild(back);
   return { back, body };
 }

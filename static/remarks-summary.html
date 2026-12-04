@@ -47,9 +47,43 @@ const label = (l) => [l.org || '—', fmtDate(l.letter_date)].filter(Boolean).jo
 
 function pics(list) {
   return (list || []).length ? el('div', { class: 'rm-images' }, list.map((i) =>
-    el('a', { href: '/remarks-image/' + i.sha, target: '_blank', rel: 'noopener' }, [el('img', { src: '/remarks-image/' + i.sha, alt: '' })]))) : null;
+    el('a', { class: 'rm-img', href: '/remarks-image/' + i.sha, target: '_blank', rel: 'noopener',
+      style: `width:${(Number(i.w) || 1) >= 1 ? '100%' : `calc(${((Number(i.w) || 1) * 100).toFixed(1)}% - 6px)`}` },
+      [el('img', { src: '/remarks-image/' + i.sha, alt: '' })]))) : null;
 }
 const textBlock = (t) => el('div', { class: 'sm-text', text: t || '' });
+
+// column widths: drag the right edge of a heading; kept in the browser per view (27.11)
+function resizable(table, key) {
+  const ths = [...table.querySelectorAll('thead th')];
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(key)); } catch (e) { /* none */ }
+  const fix = (widths) => {
+    table.style.tableLayout = 'fixed';
+    table.style.width = widths.reduce((a, w) => a + w, 0) + 'px';
+    ths.forEach((th, i) => { th.style.width = widths[i] + 'px'; });
+  };
+  if (Array.isArray(saved) && saved.length === ths.length) fix(saved);
+  ths.forEach((th, i) => {
+    if (i === 0) return;
+    const h = el('span', { class: 'sm-col-handle', title: 'Потяните, чтобы изменить ширину' });
+    th.append(h);
+    h.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      const widths = ths.map((t) => t.getBoundingClientRect().width);
+      const x0 = e.clientX, w0 = widths[i];
+      fix(widths);
+      const move = (ev) => { widths[i] = Math.max(60, w0 + ev.clientX - x0); fix(widths); };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        try { localStorage.setItem(key, JSON.stringify(widths.map(Math.round))); } catch (err) { /* private mode */ }
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+    });
+  });
+}
 
 function render() {
   const L = data.letters;
@@ -92,10 +126,12 @@ function render() {
         el('td', {}, [textBlock(r.answer), pics(r.answer_images)]),
         el('td', {}, [textBlock(r.note), pics(r.note_images)]));
     }
-    tbody.append(el('tr', { class: r.done ? 'sm-done' : '' }, cells));
+    tbody.append(el('tr', { class: r.done ? 'sm-done' : r.todo ? 'sm-todo' : '' }, cells));
   });
-  $('sm-table').replaceChildren(el('div', { class: 'sm-scroll' }, [el('table', { class: 'sm-table' + (mode === 'chrono' ? ' chrono' : '') }, [
-    el('thead', {}, [el('tr', {}, head.map((h) => el('th', { class: 'plain', text: h })))]), tbody])]));
+  const table = el('table', { class: 'sm-table' + (mode === 'chrono' ? ' chrono' : '') }, [
+    el('thead', {}, [el('tr', {}, head.map((h) => el('th', { class: 'plain', text: h })))]), tbody]);
+  $('sm-table').replaceChildren(el('div', { class: 'sm-scroll' }, [table]));
+  resizable(table, `graddok.smCols.${mode}.${head.length}`);
 }
 
 (async () => {

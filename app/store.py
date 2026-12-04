@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -104,6 +105,10 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
+# Fields a person may correct by hand (01.12): kept across «Актуализировать», the file is not touched.
+MANUAL_FIELDS = ("doc_date", "org_code", "org_name", "org_parent", "decision_id", "decision_label",
+                 "decision_kind", "project_key", "project_type", "project_name", "stage")
+
 _COPY_FIELDS = (
     "source_id", "rel_path",
     "project_key", "project_type", "project_name", "group_id", "group_title",
@@ -111,6 +116,24 @@ _COPY_FIELDS = (
     "org_code", "org_name", "org_detail", "org_parent", "note",
     "file_name", "subfolder", "size", "mtime", "doc_date", "sha256",
 )
+
+
+def dated_name(name: str, iso: str | None) -> str:
+    """The file's name with the day it came into ГРАДДОК: «Замечания КТ М3_26_20261112.pdf» (owner, 25.11)."""
+    day = (iso or "")[:10].replace("-", "")
+    if len(day) != 8 or not day.isdigit():
+        return name
+    stem, dot, ext = (name or "").rpartition(".")
+    if not dot:
+        stem, ext = name or "", ""
+    if stem.endswith("_" + day):
+        return name
+    return f"{stem}_{day}" + (f".{ext}" if dot else "")
+
+
+def letter_name(doc: dict) -> str:
+    """A letter's name for downloading and sending: with the day it appeared in the catalog."""
+    return dated_name(doc.get("file_name") or "документ.pdf", doc.get("uploaded_at") or doc.get("first_seen_at"))
 
 
 def project_folder(project_key: str) -> str:
@@ -186,10 +209,39 @@ class Store:
             ("similar_ok", "INTEGER"),
             # «Распоряжение»: valid until (entered by the admin); the red line of the plan-graph
             ("valid_until", "TEXT"),
+            # corrected by hand (01.12): {"set": {field: value}, "orig": {field: value as found}}
+            ("manual", "TEXT"),
         ):
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {ddl}")
         self._conn.commit()
+
+    def _apply_manual(self, cur, row: dict, wanted: dict, fresh: bool = False) -> None:
+        """Writes the corrected fields; «orig» keeps what was found in the file name and path."""
+        old = json.loads(row["manual"]) if row.get("manual") else None
+        orig = {k: row[k] for k in MANUAL_FIELDS} if (fresh or not old) else old["orig"]
+        changed = {k: v for k, v in wanted.items() if k in MANUAL_FIELDS and v != orig.get(k)}
+        values = {**orig, **changed}
+        cur.execute("UPDATE documents SET " + ", ".join(f"{k}=?" for k in MANUAL_FIELDS) + ", manual=? WHERE id=?",
+                    (*[values[k] for k in MANUAL_FIELDS],
+                     json.dumps({"set": changed, "orig": orig}, ensure_ascii=False) if changed else None, row["id"]))
+
+    def set_manual(self, doc_id: int, wanted: dict | None) -> dict | None:
+        """Correct a letter by hand (01.12); None — back to what the file says."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
+            if not row:
+                return None
+            row = dict(row)
+            if wanted is None:
+                old = json.loads(row["manual"]) if row.get("manual") else None
+                if old:   # the values found in the file back, nothing set
+                    self._conn.execute("UPDATE documents SET " + ", ".join(f"{k}=?" for k in MANUAL_FIELDS)
+                                       + ", manual=NULL WHERE id=?", (*[old["orig"][k] for k in MANUAL_FIELDS], doc_id))
+            else:
+                self._apply_manual(self._conn, row, wanted)
+            self._conn.commit()
+        return self.document_any(doc_id)
 
     def set_manual_new(self, doc_id: int, value: bool | None) -> dict | None:
         """Ручная пометка «новое». None возвращает автоматический расчёт."""
@@ -403,6 +455,7 @@ class Store:
                             "hidden": moved_from["hidden"],
                             "manual_new": moved_from["manual_new"],
                             "valid_until": moved_from["valid_until"],
+                            "manual": moved_from["manual"],
                         }
                         # Старая запись исчезает, её история переходит сюда.
                         cur.execute("DELETE FROM documents WHERE id=?", (moved_from["id"],))
@@ -457,9 +510,15 @@ class Store:
                 )
                 if carried:
                     cur.execute(
-                        "UPDATE documents SET hidden=?, manual_new=?, valid_until=? WHERE abs_path=?",
-                        (carried["hidden"], carried["manual_new"], carried["valid_until"], path),
+                        "UPDATE documents SET hidden=?, manual_new=?, valid_until=?, manual=? WHERE abs_path=?",
+                        (carried["hidden"], carried["manual_new"], carried["valid_until"], carried["manual"], path),
                     )
+
+            # corrections by hand win over what the scan found; what it found is kept for «как в файле»
+            for row in cur.execute("SELECT * FROM documents WHERE manual IS NOT NULL").fetchall():
+                if row["abs_path"] not in seen_paths:
+                    continue
+                self._apply_manual(cur, dict(row), json.loads(row["manual"]).get("set") or {}, fresh=True)
 
             # Всё, чего не было в обходе, помечаем как удалённое —
             # из каталога такие документы пропадают.

@@ -54,8 +54,12 @@ def test_manual_project_release_and_customer(client):
         if client.get(f"/api/admin/releases/jobs/{job['id']}").json()["state"] != "copying":
             break
         time.sleep(0.05)
-    sendings = {s["org_code"]: s for s in client.get("/api/sendings").json()["sendings"]}
-    assert sendings["Заказчик"]["due"] is None and not sendings["Заказчик"]["overdue"]   # no term
+    data = client.get("/api/sendings").json()
+    sendings = {s["org_code"]: s for s in data["sendings"]}
+    # 01.12: handing to the customer is a project event (a square), not a sending with a term
+    assert "Заказчик" not in sendings
+    cust = [e for e in data["events"] if e["kind"] == "customer"]
+    assert len(cust) == 1 and cust[0]["project_name"] == "Далта" and cust[0]["release_id"] == job["release_id"]
     assert sendings["КС"]["due"]                                                         # committee: 30 days
 
     # archive: out of the lists
@@ -63,6 +67,9 @@ def test_manual_project_release_and_customer(client):
     data = client.get("/api/sendings").json()
     assert "АГПТ - Далта" in data["archived"]
     assert all(x["folder"] != "АГПТ - Далта" for x in data["projects"])
+    # the release goes, its event goes too
+    assert client.delete(f"/api/admin/releases/{job['release_id']}").status_code == 200
+    assert not [e for e in client.get("/api/sendings").json()["events"] if e["kind"] == "customer"]
 
 
 def test_customer_term_can_be_set(client):

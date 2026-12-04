@@ -30,13 +30,15 @@ from .config import (
 from .scanner import Source, fingerprint, iter_projects, project_groups, scan, sha256
 from .releases import BlobStore, stream_zip
 from .backup import Backup, stale as backup_stale
-from .store import Store, project_folder
+from .store import Store, letter_name, project_folder
 from .users import UserError, Users
 from .notify import TelegramError, TelegramNotifier
 from .watcher import ChangeWatcher
 from .releases_api import register_release_routes
 from .shares import register_share_routes
 from .remarks import register_remark_routes
+from .feeds import register_feed_routes
+from .events import register_event_routes
 from .uploads import decorate as decorate_uploads, is_upload, pc_path, register_upload_routes
 
 log = logging.getLogger("server")
@@ -81,7 +83,10 @@ class App:
         self.serializer = URLSafeTimedSerializer(config.secret_key, salt="dpt-session")
         self.max_age = config.session_hours * 3600
         self._attempts: dict[str, list[float]] = defaultdict(list)
+        self._seen: dict[int, float] = {}       # user id → when «был в программе» was last written
         self._publishing = False
+        # «Актуализировать» step by step for the page (26.11): {"step", "done", "total", "file"}
+        self.progress: dict = {}
         self.zip_dir = config.data_dir / "zip"
         self.zip_dir.mkdir(parents=True, exist_ok=True)
         self._zips: dict[str, dict] = {}
@@ -125,6 +130,11 @@ class App:
             user = self.users.get(data["uid"])
             if not user or not user["active"] or data.get("t") != self.users.session_tag(user):
                 return None
+            # «был в программе»: a mark at most once an hour, so that every request does not write the base
+            now = time.time()
+            if now - self._seen.get(user["id"], 0) > 3600:
+                self._seen[user["id"]] = now
+                self.users.seen(user["id"])
             return {"role": user["role"], "name": user["name"] or user["login"], "uid": user["id"]}
         role = data.get("role")
         if role not in ("viewer", "admin") or data.get("pw") != self._pw_tag(role):
@@ -231,7 +241,10 @@ class App:
         """
         known = self.store.all_by_path()
         copied = 0
+        self.progress.update(step="Копирую файлы на сервер", done=0, total=len(docs), file="")
         for doc in docs:
+            self.progress["done"] += 1
+            self.progress["file"] = doc.get("file_name") or ""
             prev = known.get(doc["abs_path"])
             path = Path(doc["abs_path"])
             try:
@@ -385,8 +398,10 @@ class App:
         self._publishing = True
         try:
             sources = self.sources()
+            self.progress.update(step="Читаю папки проектов", done=0, total=0, file="")
             docs, _projects = scan(self.config, sources, with_hash=False)
             self.copy_documents(docs)
+            self.progress.update(step="Обновляю каталог", file="")
             fp = fingerprint(self.config, sources)
             stats = self.store.publish(docs, fp, note)
             for old_id, new_id in stats.pop("moved_ids", []):
@@ -395,6 +410,8 @@ class App:
             self.watcher.mark_published(fp)
             log.info("публикация #%s: %s", stats["publication_id"], stats)
             self.notify_telegram(stats["publication_id"])
+            if getattr(self, "mailer", None):          # Telegram mailing per project (25.11)
+                self.mailer.letters_published(stats["publication_id"])
             return stats
         finally:
             self._publishing = False
@@ -478,6 +495,21 @@ def create_app(config: Config | None = None) -> FastAPI:
             state.store.close()
 
     api = FastAPI(title="ГРАДДОК", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    from fastapi.exception_handlers import http_exception_handler
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    @api.exception_handler(StarletteHTTPException)
+    async def login_for_pages(request: Request, exc: StarletteHTTPException):
+        """A file link opened with an expired session: the login page, then the file (not a JSON line).
+
+        Asked on 25.11: «не даёт скачать» — the browser showed {"detail":"Требуется вход"}.
+        """
+        if (exc.status_code == 401 and request.method == "GET" and not request.url.path.startswith("/api/")
+                and "text/html" in request.headers.get("accept", "")):
+            target = request.url.path + (("?" + request.url.query) if request.url.query else "")
+            return RedirectResponse("/login?next=" + quote(target, safe=""), status_code=303)
+        return await http_exception_handler(request, exc)
 
     @api.middleware("http")
     async def protective_headers(request: Request, call_next):
@@ -671,9 +703,11 @@ def create_app(config: Config | None = None) -> FastAPI:
         rows = state.store.documents()
         decorate_uploads(rows)
         sheets = state.remarks.summary() if getattr(state, "remarks", None) else {}
+        outgoing = state.application_links(rows) if getattr(state, "application_links", None) else {}
         for row in rows:
             mark_document(row, latest_id)
             row["remarks"] = sheets.get(row["id"])
+            row["outgoing"] = outgoing.get(row["id"])     # «Заявление»: went out, with a release or as a request
             for hidden in ("sha256", "abs_path", "rel_path", "source_id"):
                 row.pop(hidden, None)
         return {
@@ -750,7 +784,7 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     def send(doc_id: int, disposition: str) -> FileResponse:
         doc, path = resolve(doc_id)
-        header = f"{disposition}; filename*=UTF-8''{quote(doc['file_name'])}"
+        header = f"{disposition}; filename*=UTF-8''{quote(letter_name(doc))}"
         return FileResponse(
             path,
             media_type="application/pdf",
@@ -759,12 +793,15 @@ def create_app(config: Config | None = None) -> FastAPI:
 
     state.send_doc = send   # share links (app/shares.py)
 
+    # «/<id>/<file name>»: the same file with its name in the address (25.11 — iPhone saves it as a PDF)
+    @api.get("/file/{doc_id}/{name}")
     @api.get("/file/{doc_id}")
-    def view_file(doc_id: int, role: str = Depends(require_viewer)):
+    def view_file(doc_id: int, name: str = "", role: str = Depends(require_viewer)):
         return send(doc_id, "inline")
 
+    @api.get("/download/{doc_id}/{name}")
     @api.get("/download/{doc_id}")
-    def download_file(doc_id: int, role: str = Depends(require_viewer)):
+    def download_file(doc_id: int, name: str = "", role: str = Depends(require_viewer)):
         return send(doc_id, "attachment")
 
     # ----------------------------------------------- скачивание нескольких
@@ -798,7 +835,7 @@ def create_app(config: Config | None = None) -> FastAPI:
             )]
             if doc["stage"]:
                 parts.append(safe_name(doc["stage"] + " этап"))
-            name = safe_name(doc["file_name"], "документ.pdf")
+            name = safe_name(letter_name(doc), "документ.pdf")
             entry = "/".join(parts + [name])
 
             # Одинаковые имена в разных папках возможны — разводим суффиксом.
@@ -953,18 +990,29 @@ def create_app(config: Config | None = None) -> FastAPI:
         # Пересобираем индекс, только если на диске действительно что-то
         # изменилось. Иначе повторное нажатие создавало бы пустую публикацию
         # и сбрасывало пометки «НОВОЕ» у документов прошлой.
-        changed = state.watcher.recheck(force=True)
-        first_run = state.store.latest_publication() is None
-        copies = state.fill_copies()
-        if changed or first_run:
-            stats = state.publish("ручное обновление")
-            stats["reindexed"] = True
-        else:
-            stats = dict(state.store.latest_publication() or {})
-            stats["reindexed"] = False
+        state.progress.clear()
+        state.progress.update(step="Проверяю, что изменилось на ПК", done=0, total=0, file="", running=True)
+        try:
+            changed = state.watcher.recheck(force=True)
+            first_run = state.store.latest_publication() is None
+            state.progress.update(step="Докопирую недостающие копии", file="")
+            copies = state.fill_copies()
+            if changed or first_run:
+                stats = state.publish("ручное обновление")
+                stats["reindexed"] = True
+            else:
+                stats = dict(state.store.latest_publication() or {})
+                stats["reindexed"] = False
+        finally:
+            state.progress.update(running=False, step="", file="")
 
         stats["copies_filled"] = copies
         return stats
+
+    @api.get("/api/admin/publish/progress")
+    def admin_publish_progress(role: str = Depends(require_admin)):
+        """Where «Актуализировать» is now: the page asks every second while the button is pressed."""
+        return dict(state.progress)
 
     @api.get("/api/admin/telegram")
     def admin_telegram(role: str = Depends(require_admin)):
@@ -1246,6 +1294,50 @@ def create_app(config: Config | None = None) -> FastAPI:
             row.pop(hidden, None)
         return row
 
+    @api.patch("/api/documents/{doc_id}/edit")
+    def edit_document(doc_id: int, payload: dict = Body(...), role: str = Depends(require_editor)):
+        """Correct a letter by hand (01.12): date, committee, kind, project, stage. «reset» — as in the file.
+
+        Kept across «Актуализировать»; the file on the PC is not touched. Admin and «Исполнитель».
+        """
+        row = state.store.document_any(doc_id)
+        if not row or row.get("hidden"):
+            raise HTTPException(404, "Документ не найден")
+        if payload.get("reset"):
+            row = state.store.set_manual(doc_id, None)
+        else:
+            wanted: dict = {}
+            if "doc_date" in payload:
+                raw = str(payload["doc_date"] or "")[:10]
+                if raw and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+                    raise HTTPException(400, "Дата: ДД-ММ-ГГГГ")
+                wanted["doc_date"] = raw or None
+            if "org_code" in payload:
+                code = str(payload["org_code"] or "").strip()
+                c = next((x for x in cfg.committees if x.code == code), None)
+                if code and not c:
+                    raise HTTPException(400, f"Нет такого органа: {code}")
+                wanted.update(org_code=code or None, org_name=c.name if c else None, org_parent=c.parent if c else None)
+            if "decision_id" in payload:
+                d = next((x for x in cfg.decisions if x.id == payload["decision_id"]), None)
+                if not d:
+                    raise HTTPException(400, "Неизвестный вид документа")
+                wanted.update(decision_id=d.id, decision_label=d.label, decision_kind=d.kind)
+            if "project_key" in payload:
+                p = next((x for x in state.store.projects() if x["project_key"] == payload["project_key"]), None)
+                if not p:
+                    raise HTTPException(400, "Нет такого проекта")
+                wanted.update(project_key=p["project_key"], project_type=p["project_type"], project_name=p["project_name"])
+            if "stage" in payload:
+                wanted["stage"] = (str(payload["stage"] or "").strip()[:20] or None)
+            row = state.store.set_manual(doc_id, wanted)
+        log.info("письмо #%s исправлено вручную: %s", doc_id, "сброс" if payload.get("reset") else sorted(payload))
+        pub = state.store.latest_publication()
+        mark_document(row, pub["id"] if pub else None)
+        for hidden in ("sha256", "abs_path", "rel_path", "source_id"):
+            row.pop(hidden, None)
+        return row
+
     @api.get("/api/admin/committees")
     def admin_committees(role: str = Depends(require_admin)):
         return {"committees": committees_payload()}
@@ -1307,10 +1399,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             "config": str(cfg.path),
         }
 
+    register_event_routes(api, state, require_viewer, require_editor)   # before releases: they make events
     register_release_routes(api, state, require_viewer, require_admin, browse_roots)
     register_upload_routes(api, state, require_viewer, require_admin)
     register_share_routes(api, state, require_admin, COOKIE_NAME, STATIC_DIR, PAGE_HEADERS)
     register_remark_routes(api, state, require_viewer, require_editor, require_admin)
+    register_feed_routes(api, state, require_admin, project_list)
 
     api.mount("/static", RevalidatedStatic(directory=STATIC_DIR), name="static")
     return api

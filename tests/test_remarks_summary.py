@@ -66,3 +66,14 @@ def test_word_names():
                                   L("ППТЛ", "Красносельское шоссе", "КРТИ", "2026-11-13")]) == "Сводная ППТЛ Красносельское шоссе КТ+КРТИ.docx"
     assert word_name("chrono", [L("ППТЛ", "Магистраль 1", "КТ", "2026-10-21"), L("ППТЛ", "Магистраль 2", "КТ", "2026-12-12")]) == \
         "Хронология ППТЛ 2 проекта КТ.docx"
+
+
+def test_done_without_answer_says_so():
+    """30.11: «учтено» with an empty answer goes out as «Замечание учтено» (Word, summary)."""
+    from app.remarks import answer_text
+    assert answer_text({"answer": "", "status": "done", "answer_images": []}) == "Замечание учтено"
+    assert answer_text({"answer": "Добавлено.", "status": "done", "answer_images": []}) == "Добавлено."
+    assert answer_text({"answer": "", "status": "todo", "answer_images": []}) == ""
+    assert answer_text({"answer": "", "status": "done", "answer_images": [{"sha": "x"}]}) == ""   # a picture is the answer
+    s = build_summary([sheet(1, "КТ", "2026-10-21", [item(1, A1, "", "done")])])
+    assert s["rows"][0]["answer"] == "Замечание учтено"

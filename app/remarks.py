@@ -24,7 +24,55 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 log = logging.getLogger("remarks")
 
-STATUSES = {"work": "в работе", "done": "учтено", "disagree": "не согласны / пояснение"}
+STATUSES = {"work": "в работе", "todo": "к выполнению", "done": "учтено", "disagree": "не согласны / пояснение"}
+SIZES = (0.25, 0.33, 0.5, 1.0)                 # a picture's width: ¼, ⅓, ½ of the cell or all of it (30.11)
+
+
+def size_of(img: dict) -> float:
+    try:
+        w = float(img.get("w") or 1.0)
+    except (TypeError, ValueError):
+        return 1.0
+    return min(SIZES, key=lambda s: abs(s - w))
+
+
+def picture(img: dict) -> dict:
+    """A picture as stored: sha, type and, when not the whole width, its size."""
+    out = {"sha": img["sha"], "type": img.get("type")}
+    if size_of(img) < 1.0:
+        out["w"] = size_of(img)
+    return out
+
+
+def add_pictures(cell, images: list[dict], width_cm: float, blob_path, para=None) -> None:
+    """Pictures into a Word cell: the ones that fit side by side share a line (¼+¼+½, ⅓+⅓+⅓…)."""
+    from docx.shared import Cm
+
+    line, used = para, 1.0 if para is None else 0.0
+    for img in images or []:
+        path = blob_path(img.get("sha", ""))
+        if not path:
+            continue
+        w = size_of(img)
+        if used + w > 1.001 or line is None:
+            line, used = cell.add_paragraph(), 0.0
+        try:
+            line.add_run().add_picture(io.BytesIO(path.read_bytes()), width=Cm(max(1.0, (width_cm - 0.4) * w - (0.15 if w < 1 else 0))))
+            used += w
+        except Exception as exc:  # noqa: BLE001  a broken picture must not break the export
+            log.warning("картинка %s не вставлена: %s", img.get("sha"), exc)
+
+
+DONE_TEXT = "Замечание учтено"                 # the answer of an item «учтено» left without one (30.11)
+
+
+def answer_text(it: dict) -> str:
+    """The answer as it goes out: an item «учтено» with no answer and no picture says «Замечание учтено»."""
+    text = (it.get("answer") or "").strip()
+    if not text and it.get("status") == "done" and not it.get("answer_images"):
+        return DONE_TEXT
+    return it.get("answer") or ""
+DONE = ("done", "disagree")                    # answered: «учтено» or «не согласны»
 REMARK_KINDS = ("negative", "neutral")         # refusal, remarks: the documents that get a sheet
 MAX_IMAGE = 10 * 1024 * 1024
 IMAGE_TYPES = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"GIF8": "image/gif"}
@@ -36,6 +84,7 @@ CREATE TABLE IF NOT EXISTS remark_sheets (
     letter_no   TEXT NOT NULL DEFAULT '',
     letter_date TEXT,
     text_ok     INTEGER NOT NULL DEFAULT 1, -- 0: no text layer (a scan), items are entered by hand
+    board       TEXT NOT NULL DEFAULT '',   -- JSON {"blocks": [...], "todos": [...]}: what to do on the project (02.12)
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
@@ -50,7 +99,9 @@ CREATE TABLE IF NOT EXISTS remark_items (
     answer_images TEXT NOT NULL DEFAULT '[]',   -- [{"sha": …, "type": "image/png"}]
     note_images   TEXT NOT NULL DEFAULT '[]',
     repeat        TEXT NOT NULL DEFAULT '',     -- JSON: the same remark in an earlier letter (snapshot)
-    note_blocks   TEXT NOT NULL DEFAULT ''      -- JSON: the note as text and pictures in order (13.11)
+    note_blocks   TEXT NOT NULL DEFAULT '',     -- JSON: the note as text and pictures in order (13.11)
+    note_entries  TEXT NOT NULL DEFAULT '',     -- JSON: the note as a feed of dated entries (30.11)
+    todos         TEXT NOT NULL DEFAULT ''      -- JSON: the item's checklist [{"t": text, "ok": bool}] (01.12)
 );
 """
 
@@ -135,6 +186,7 @@ def find_repeats(items: list[dict], earlier: list[dict]) -> int:
         if not (it.get("note") or "").strip():
             it["note"] = ref
             it["note_blocks"] = [{"t": "text", "v": ref}] + [b for b in note_blocks_of({**it, "note": ""}) if b["t"] == "img"]
+            it["note_entries"] = [{"id": "r", "d": "", "by": "", "blocks": it["note_blocks"]}]
         if not (it.get("answer") or "").strip() and old["answer"]:
             it["answer"] = old["answer"]          # a draft: the status stays «в работе» until checked
             it["answer_images"] = list(old.get("answer_images") or [])
@@ -160,11 +212,92 @@ def note_blocks_of(it: dict) -> list[dict]:
                 else:
                     out.append({"t": "text", "v": b["v"]})
             elif b.get("t") == "img" and re.fullmatch(r"[0-9a-f]{64}", str(b.get("sha", ""))):
-                out.append({"t": "img", "sha": b["sha"], "type": b.get("type")})
+                out.append({"t": "img", **picture(b)})
         return out
     out = [{"t": "text", "v": str(it.get("note") or "")}] if (it.get("note") or "").strip() else []
-    out += [{"t": "img", "sha": i["sha"], "type": i.get("type")} for i in (it.get("note_images") or [])
+    out += [{"t": "img", **picture(i)} for i in (it.get("note_images") or [])
             if isinstance(i, dict) and i.get("sha")]
+    return out
+
+
+def entries_of(it: dict) -> list[dict]:
+    """The note as a feed (30.11): [{"id", "d": YYYY-MM-DD or "", "by", "blocks": [...], "ev": event id}].
+
+    A note written before the feed becomes its first entry, without a date. Empty entries are dropped.
+    """
+    raw = it.get("note_entries")
+    if not isinstance(raw, list):
+        blocks = note_blocks_of(it)
+        return [{"id": "e0", "d": "", "by": "", "blocks": blocks}] if blocks else []
+    out = []
+    for n, e in enumerate(raw):
+        if not isinstance(e, dict):
+            continue
+        blocks = note_blocks_of({"note_blocks": e.get("blocks") if isinstance(e.get("blocks"), list) else []})
+        if not any(b["t"] == "img" or b["v"].strip() for b in blocks):
+            continue
+        d = str(e.get("d") or "")[:10]
+        entry = {"id": re.sub(r"[^0-9A-Za-z_-]", "", str(e.get("id") or ""))[:24] or f"e{n}",
+                 "d": d if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) else "",
+                 "by": str(e.get("by") or "").strip()[:80], "blocks": blocks}
+        try:
+            if e.get("ev") is not None:
+                entry["ev"] = int(e["ev"])
+        except (TypeError, ValueError):
+            pass
+        out.append(entry)
+    return out
+
+
+def todos_of(it: dict) -> list[dict]:
+    """The item's checklist (01.12): what is to be done for the remark and what is done. Empty lines dropped."""
+    out = []
+    for t in it.get("todos") if isinstance(it.get("todos"), list) else []:
+        if isinstance(t, dict) and str(t.get("t") or "").strip():
+            out.append({"t": str(t["t"]).strip()[:300], "ok": bool(t.get("ok"))})
+    return out[:50]
+
+
+def board_of(raw) -> dict:
+    """The sheet's board (02.12): text and pictures in order, and a checklist — what the project needs."""
+    try:
+        b = json.loads(raw) if isinstance(raw, str) and raw else (raw if isinstance(raw, dict) else {})
+    except ValueError:
+        b = {}
+    return {"blocks": note_blocks_of({"note_blocks": b.get("blocks") if isinstance(b.get("blocks"), list) else []}),
+            "todos": todos_of(b)}
+
+
+def flatten_entries(entries: list[dict]) -> list[dict]:
+    """The feed as one note for Word and the summary: «ДД-ММ-ГГГГ — text», one entry after another."""
+    out: list[dict] = []
+    for e in entries:
+        blocks = [dict(b) for b in e["blocks"]]
+        if out:
+            out.append({"t": "text", "v": "\n"})
+        if e.get("d"):
+            head = _ddmmyyyy(e["d"])
+            if blocks and blocks[0]["t"] == "text":
+                blocks[0]["v"] = f"{head} — " + blocks[0]["v"].lstrip("\n")
+            else:
+                blocks.insert(0, {"t": "text", "v": head + "\n"})
+        out += blocks
+    return note_blocks_of({"note_blocks": out})
+
+
+def event_links(conn: sqlite3.Connection) -> dict[int, list[dict]]:
+    """Project event id → the remark items whose feed refers to it: one meeting, many remarks (30.11)."""
+    out: dict[int, list[dict]] = {}
+    for r in conn.execute("SELECT sheet_id, pos, note_entries FROM remark_items WHERE note_entries LIKE '%\"ev\"%'"):
+        try:
+            entries = json.loads(r["note_entries"])
+        except ValueError:
+            continue
+        for e in entries:
+            if isinstance(e, dict) and isinstance(e.get("ev"), int):
+                refs = out.setdefault(e["ev"], [])
+                if not any(x["sheet_id"] == r["sheet_id"] and x["pos"] == r["pos"] for x in refs):
+                    refs.append({"sheet_id": r["sheet_id"], "pos": r["pos"]})
     return out
 
 
@@ -176,11 +309,17 @@ class Remarks:
         self._lock = lock
         with self._lock:
             self._conn.executescript(SCHEMA)
+            if "board" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(remark_sheets)")}:
+                self._conn.execute("ALTER TABLE remark_sheets ADD COLUMN board TEXT NOT NULL DEFAULT ''")
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(remark_items)")}
             if "repeat" not in cols:
                 self._conn.execute("ALTER TABLE remark_items ADD COLUMN repeat TEXT NOT NULL DEFAULT ''")
             if "note_blocks" not in cols:
                 self._conn.execute("ALTER TABLE remark_items ADD COLUMN note_blocks TEXT NOT NULL DEFAULT ''")
+            if "note_entries" not in cols:
+                self._conn.execute("ALTER TABLE remark_items ADD COLUMN note_entries TEXT NOT NULL DEFAULT ''")
+            if "todos" not in cols:
+                self._conn.execute("ALTER TABLE remark_items ADD COLUMN todos TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
     def sheet(self, sid: int) -> dict | None:
@@ -200,15 +339,21 @@ class Remarks:
             d["note_images"] = json.loads(d["note_images"] or "[]")
             d["repeat"] = json.loads(d["repeat"]) if d.get("repeat") else None
             d["note_blocks"] = note_blocks_of({**d, "note_blocks": json.loads(d["note_blocks"]) if d.get("note_blocks") else None})
+            d["note_entries"] = entries_of({**d, "note_entries": json.loads(d["note_entries"]) if d.get("note_entries") else None})
+            d["note_blocks"] = flatten_entries(d["note_entries"])
+            d["todos"] = todos_of({"todos": json.loads(d["todos"]) if d.get("todos") else []})
             out.append(d)
         return out
 
     def summary(self) -> dict[int, dict]:
         """doc_id → {sheet_id, total, done}: for the letters list and «Сроки»."""
         rows = self._conn.execute(
-            "SELECT s.id, s.doc_id, COUNT(i.id) AS total, SUM(CASE WHEN i.status!='work' THEN 1 ELSE 0 END) AS done "
+            "SELECT s.id, s.doc_id, COUNT(i.id) AS total, "
+            "SUM(CASE WHEN i.status IN ('done','disagree') THEN 1 ELSE 0 END) AS done, "
+            "SUM(CASE WHEN i.status='todo' THEN 1 ELSE 0 END) AS todo "
             "FROM remark_sheets s LEFT JOIN remark_items i ON i.sheet_id=s.id GROUP BY s.id").fetchall()
-        return {r["doc_id"]: {"sheet_id": r["id"], "total": r["total"], "done": r["done"] or 0} for r in rows}
+        return {r["doc_id"]: {"sheet_id": r["id"], "total": r["total"], "done": r["done"] or 0, "todo": r["todo"] or 0}
+                for r in rows}
 
     def sheets(self) -> list[dict]:
         return [dict(r) for r in self._conn.execute("SELECT * FROM remark_sheets").fetchall()]
@@ -230,17 +375,19 @@ class Remarks:
             status = it.get("status") if it.get("status") in STATUSES else "work"
             # the note: text and pictures in order; its plain text and picture list are kept alongside
             # (they serve the summary, repeats and the check that a picture is still in use)
-            blocks = note_blocks_of(it)
+            entries = entries_of(it)
+            blocks = flatten_entries(entries)          # the feed as one note: Word, the summary, duplicates
             note = "\n".join(b["v"] for b in blocks if b["t"] == "text").strip()
-            note_images = [{"sha": b["sha"], "type": b.get("type")} for b in blocks if b["t"] == "img"]
+            note_images = [picture(b) for b in blocks if b["t"] == "img"]
             self._conn.execute(
-                "INSERT INTO remark_items(sheet_id,pos,remark,answer,note,status,answer_images,note_images,repeat,note_blocks) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO remark_items(sheet_id,pos,remark,answer,note,status,answer_images,note_images,repeat,note_blocks,note_entries,todos) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, pos, str(it.get("remark") or ""), str(it.get("answer") or ""), note, status,
                  json.dumps(it.get("answer_images") or [], ensure_ascii=False),
                  json.dumps(note_images, ensure_ascii=False),
                  json.dumps(it["repeat"], ensure_ascii=False) if isinstance(it.get("repeat"), dict) else "",
-                 json.dumps(blocks, ensure_ascii=False)))
+                 json.dumps(blocks, ensure_ascii=False), json.dumps(entries, ensure_ascii=False),
+                 json.dumps(todos_of(it), ensure_ascii=False)))
 
     def save(self, sid: int, version: str | None, fields: dict, items: list[dict] | None) -> dict:
         """Optimistic: the version is the sheet's updated_at seen by the editor."""
@@ -250,7 +397,7 @@ class Remarks:
                 raise HTTPException(404, "Лист замечаний не найден")
             if version and version != sheet["updated_at"]:
                 raise HTTPException(409, "Лист изменил кто-то другой — обновите страницу, ваши последние правки не сохранены")
-            sets = {k: fields[k] for k in ("letter_no", "letter_date") if k in fields}
+            sets = {k: fields[k] for k in ("letter_no", "letter_date", "board") if k in fields}
             sets["updated_at"] = _now()
             if sets["updated_at"] == sheet["updated_at"]:          # two saves within a second
                 sets["updated_at"] = sets["updated_at"][:19] + ".1" + sets["updated_at"][19:]
@@ -291,7 +438,8 @@ class Remarks:
     def uses_blob(self, sha: str) -> bool:
         like = f'%"{sha}"%'
         return self._conn.execute(
-            "SELECT 1 FROM remark_items WHERE answer_images LIKE ? OR note_images LIKE ? LIMIT 1", (like, like)
+            "SELECT 1 FROM remark_items WHERE answer_images LIKE ? OR note_images LIKE ? "
+            "UNION SELECT 1 FROM remark_sheets WHERE board LIKE ? LIMIT 1", (like, like, like)
         ).fetchone() is not None
 
 
@@ -346,34 +494,31 @@ def build_word(sheet: dict, doc: dict, items: list[dict], blob_path, with_notes:
         cell.text = text or ""
         for run in cell.paragraphs[0].runs:
             run.font.name = "Cambria"
-        for img in images or []:
-            path = blob_path(img.get("sha", ""))
-            if not path:
-                continue
-            try:
-                cell.add_paragraph().add_run().add_picture(io.BytesIO(path.read_bytes()), width=Cm(width_cm - 0.4))  # a stream: the copy has no extension, Word needs «.png»
-            except Exception as exc:  # noqa: BLE001  a broken picture must not break the export
-                log.warning("картинка %s не вставлена: %s", img.get("sha"), exc)
+        add_pictures(cell, images, width_cm, blob_path)
 
     def fill_blocks(cell, blocks: list[dict], width_cm: float) -> None:
         """Text and pictures in the order they were written."""
-        first = True
+        first, run_of_pictures = True, []
+
+        def flush():
+            nonlocal first
+            if run_of_pictures:
+                add_pictures(cell, run_of_pictures, width_cm, blob_path, cell.paragraphs[0] if first else None)
+                first = False
+                run_of_pictures.clear()
+
         for b in blocks:
             if b["t"] == "text":
-                for line in b["v"].strip("\n").split("\n") if b["v"].strip() else []:
+                lines = b["v"].strip("\n").split("\n") if b["v"].strip() else []
+                if lines:
+                    flush()
+                for line in lines:
                     para = cell.paragraphs[0] if first else cell.add_paragraph()
                     para.add_run(line).font.name = "Cambria"
                     first = False
             else:
-                path = blob_path(b.get("sha", ""))
-                if not path:
-                    continue
-                para = cell.paragraphs[0] if first else cell.add_paragraph()
-                try:
-                    para.add_run().add_picture(io.BytesIO(path.read_bytes()), width=Cm(width_cm - 0.4))
-                    first = False
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("картинка %s не вставлена: %s", b.get("sha"), exc)
+                run_of_pictures.append(b)          # pictures one after another may share a line
+        flush()
 
     for idx, it in enumerate(items, 1):
         row = table.add_row()
@@ -382,9 +527,12 @@ def build_word(sheet: dict, doc: dict, items: list[dict], blob_path, with_notes:
             cell.width = Cm(w)
         fill(cells[0], str(idx), [], widths[0])
         fill(cells[1], it["remark"], [], widths[1])
-        fill(cells[2], it["answer"], it["answer_images"], widths[2])
+        fill(cells[2], answer_text(it), it["answer_images"], widths[2])
         if with_notes:
-            fill_blocks(cells[3], it.get("note_blocks") or note_blocks_of(it), widths[3])
+            # notes=2: only the latest entry of each feed (04.12)
+            blocks = (flatten_entries(it["note_entries"][-1:]) if with_notes == 2 and isinstance(it.get("note_entries"), list)
+                      else it.get("note_blocks") or note_blocks_of(it))
+            fill_blocks(cells[3], blocks, widths[3])
         row._element.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
 
     buf = io.BytesIO()
@@ -421,7 +569,7 @@ def word_name(kind: str, letters: list[dict], with_notes: bool = True) -> str:
         when = f"{m.group(2)}.{m.group(1)}" if m else ""
     what = {"answers": "Ответы", "combined": "Сводная", "chrono": "Хронология"}[kind]
     parts = [what, "+".join(types), project, "+".join(orgs[:4]) + ("+…" if len(orgs) > 4 else ""), when,
-             "" if with_notes else "без прим"]
+             "" if with_notes == 1 or with_notes is True else "посл прим" if with_notes == 2 else "без прим"]
     name = " ".join(x for x in parts if x)
     name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip(" .") or what
     return name[:120] + ".docx"
@@ -496,6 +644,7 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
         if not sheet:
             raise HTTPException(404, "Лист замечаний не найден")
         doc = state.store.document_any(sheet["doc_id"]) or {}
+        sheet["board"] = board_of(sheet.get("board"))
         return {"sheet": sheet, "doc": doc_brief(doc), "items": store.items(sid), "statuses": STATUSES,
                 "sending": rounds(sheet["doc_id"]),
                 "can_edit": role in ("admin", "editor"), "can_delete": role == "admin"}
@@ -512,7 +661,7 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
             out.append({**s, "doc": doc_brief(doc), "letter_no": sheet["letter_no"], "letter_date": sheet["letter_date"],
                         "text_ok": bool(sheet["text_ok"]), "updated_at": sheet["updated_at"]})
         out.sort(key=lambda x: x["letter_date"] or "", reverse=True)
-        return {"sheets": out, "can_edit": role in ("admin", "editor")}
+        return {"sheets": out, "can_edit": role in ("admin", "editor"), "can_delete": role == "admin"}
 
     @api.post("/api/remarks")
     def create(payload: dict = Body(...), role: str = Depends(require_editor)):
@@ -559,12 +708,22 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
             raise HTTPException(400, "Неверный список пунктов")
         for it in items or []:
             for key in ("answer_images", "note_images"):
-                it[key] = [{"sha": i["sha"], "type": i.get("type")} for i in (it.get(key) or [])
+                it[key] = [picture(i) for i in (it.get(key) or [])
                            if isinstance(i, dict) and blob_path(i.get("sha", ""))]
             if isinstance(it.get("note_blocks"), list):
                 it["note_blocks"] = [b for b in it["note_blocks"]
                                      if isinstance(b, dict) and (b.get("t") != "img" or blob_path(str(b.get("sha", ""))))]
+            for e in it.get("note_entries") if isinstance(it.get("note_entries"), list) else []:
+                if isinstance(e, dict) and isinstance(e.get("blocks"), list):
+                    e["blocks"] = [b for b in e["blocks"]
+                                   if isinstance(b, dict) and (b.get("t") != "img" or blob_path(str(b.get("sha", ""))))]
         fields = {}
+        if isinstance(payload.get("board"), dict):
+            b = payload["board"]
+            if isinstance(b.get("blocks"), list):
+                b["blocks"] = [x for x in b["blocks"]
+                               if isinstance(x, dict) and (x.get("t") != "img" or blob_path(str(x.get("sha", ""))))]
+            fields["board"] = json.dumps(board_of(b), ensure_ascii=False)
         if "letter_no" in payload:
             fields["letter_no"] = str(payload["letter_no"] or "").strip()[:100]
         if "letter_date" in payload:
@@ -650,16 +809,110 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
                                  media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                  headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
 
+    @api.get("/remarks-words")
+    def words_zip(ids: str, notes: int = 1, role: str = Depends(require_viewer)):
+        """The ticked sheets, each as its own Word file, in one archive (27.11)."""
+        import zipfile
+
+        try:
+            wanted = list(dict.fromkeys(int(x) for x in ids.split(",") if x.strip()))
+        except ValueError:
+            raise HTTPException(400, "Неверный список листов") from None
+        if not wanted:
+            raise HTTPException(400, "Не выбраны листы")
+        buf = io.BytesIO()
+        used: set[str] = set()
+        projects: set[str] = set()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for sid in wanted:
+                sheet = store.sheet(sid)
+                if not sheet:
+                    raise HTTPException(404, f"Лист {sid} не найден")
+                doc = state.store.document_any(sheet["doc_id"]) or {}
+                projects.add(" ".join(x for x in (doc.get("project_type"), doc.get("project_name")) if x))
+                name = word_name("answers", [{"project_type": doc.get("project_type"), "project_name": doc.get("project_name"),
+                                              "stage": doc.get("stage"), "org": doc.get("org_code"),
+                                              "letter_date": sheet.get("letter_date")}], notes)
+                base, n = name, 2
+                while name in used:                       # two letters of one committee on one day
+                    name = base[:-5] + f" ({n}).docx"
+                    n += 1
+                used.add(name)
+                z.writestr(name, build_word(sheet, doc, store.items(sid), blob_path, notes))
+        title = ("Ответы " + projects.pop() if len(projects) == 1 else f"Ответы {len(wanted)} листов") \
+            + ("" if notes == 1 else " посл прим" if notes == 2 else " без прим") + ".zip"
+        return StreamingResponse(io.BytesIO(buf.getvalue()), media_type="application/zip",
+                                 headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(title)}"})
+
+    @api.post("/api/remarks/fill-duplicates")
+    def fill_duplicates(payload: dict = Body(...), role: str = Depends(require_editor)):
+        """Ticked sheets of one project: alike items (≥ 90 %) get the answer / note from a filled one (27.11).
+
+        Only empty answers and notes are filled; the newest filled one is the source. The status goes
+        along (27.11): an item still «в работе» takes the newest other status of its duplicates.
+        """
+        import copy
+
+        from .remarks_summary import build_summary
+
+        try:
+            wanted = list(dict.fromkeys(int(x) for x in payload.get("ids") or []))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Неверный список листов") from None
+        if len(wanted) < 2:
+            raise HTTPException(400, "Отметьте два листа или больше")
+        sheets = []
+        for sid in wanted:
+            sheet = store.sheet(sid)
+            if not sheet:
+                raise HTTPException(404, f"Лист {sid} не найден")
+            sheets.append({"sheet": sheet, "doc": state.store.document_any(sheet["doc_id"]) or {}, "items": store.items(sid)})
+        if len({(s["doc"].get("project_type"), s["doc"].get("project_name")) for s in sheets}) > 1:
+            raise HTTPException(400, "Дубли ищутся в листах одного проекта")
+        items = {s["sheet"]["id"]: s["items"] for s in sheets}
+        table = build_summary(copy.deepcopy(sheets))
+        letters = table["letters"]
+        filled, touched = 0, set()
+
+        def item_of(member):
+            sid = letters[member["letter"]]["sheet_id"]
+            return sid, next(x for x in items[sid] if x["pos"] == member["pos"])
+
+        for row in table["rows"]:
+            members = [item_of(m) for m in row["members"]] if row.get("members") else []
+            if len(members) < 2:
+                continue
+            answers = [it for _, it in members if (it.get("answer") or "").strip() or it.get("answer_images")]
+            notes = [it for _, it in members if it.get("note_entries")]
+            statuses = [it["status"] for _, it in members if it.get("status") and it["status"] != "work"]
+            for sid, it in members:
+                open_todos = any(not t["ok"] for t in todos_of(it))   # «учтено» only with every thing done (04.12)
+                if statuses and it.get("status", "work") == "work" and not (statuses[-1] == "done" and open_todos):
+                    it["status"] = statuses[-1]
+                    filled += 1
+                    touched.add(sid)
+                if answers and not (it.get("answer") or "").strip() and not it.get("answer_images"):
+                    it["answer"], it["answer_images"] = answers[-1]["answer"], list(answers[-1].get("answer_images") or [])
+                    filled += 1
+                    touched.add(sid)
+                if notes and not it.get("note_entries"):
+                    it["note_entries"] = copy.deepcopy(notes[-1]["note_entries"])
+                    filled += 1
+                    touched.add(sid)
+        for sid in touched:
+            store.set_items(sid, items[sid])
+        return {"filled": filled, "sheets": len(touched)}
+
     @api.get("/remarks/{sid}/word")
     def word(sid: int, notes: int = 1, role: str = Depends(require_viewer)):
         sheet = store.sheet(sid)
         if not sheet:
             raise HTTPException(404, "Лист замечаний не найден")
         doc = state.store.document_any(sheet["doc_id"]) or {}
-        data = build_word(sheet, doc, store.items(sid), blob_path, bool(notes))
+        data = build_word(sheet, doc, store.items(sid), blob_path, notes)
         name = word_name("answers", [{"project_type": doc.get("project_type"), "project_name": doc.get("project_name"),
                                       "stage": doc.get("stage"), "org": doc.get("org_code"),
-                                      "letter_date": sheet.get("letter_date")}], bool(notes))
+                                      "letter_date": sheet.get("letter_date")}], notes)
         return StreamingResponse(io.BytesIO(data),
                                  media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                  headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
