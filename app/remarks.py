@@ -15,11 +15,11 @@ import re
 import sqlite3
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import Body, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
 log = logging.getLogger("remarks")
@@ -75,12 +75,23 @@ def answer_text(it: dict) -> str:
 DONE = ("done", "disagree")                    # answered: «учтено» or «не согласны»
 REMARK_KINDS = ("negative", "neutral")         # refusal, remarks: the documents that get a sheet
 MAX_IMAGE = 10 * 1024 * 1024
+MAX_LETTER = 100 * 1024 * 1024
+WORK_DAYS = 30          # sheets without a project («Рабочие замечания») are kept this long (08.12)
+SHEET_COLS = ("id", "doc_id", "title", "project_type", "project_name", "project_key", "org_code", "file_sha",
+              "file_name", "letter_no", "letter_date", "text_ok", "board", "created_at", "updated_at")
 IMAGE_TYPES = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"GIF8": "image/gif"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS remark_sheets (
     id          INTEGER PRIMARY KEY,
-    doc_id      INTEGER NOT NULL UNIQUE,    -- the letter in the catalog
+    doc_id      INTEGER,                    -- the letter in the catalog; NULL: a letter uploaded in «Замечания» (08.12)
+    title       TEXT NOT NULL DEFAULT '',   -- several sheets of one letter differ by it (08.12)
+    project_type TEXT,                      -- an uploaded letter: the project and committee picked by hand, may be empty
+    project_name TEXT,
+    project_key TEXT,
+    org_code    TEXT,
+    file_sha    TEXT,                       -- an uploaded letter: its PDF in blobs
+    file_name   TEXT,
     letter_no   TEXT NOT NULL DEFAULT '',
     letter_date TEXT,
     text_ok     INTEGER NOT NULL DEFAULT 1, -- 0: no text layer (a scan), items are entered by hand
@@ -136,8 +147,10 @@ def parse_letter(path: Path) -> dict:
     meta = parser.extract_metadata() or {}
     items = [clean(r.get("text", "")) for r in parser.parse_remarks_by_paragraphs()]
     number = (meta.get("document_number") or "").strip()
+    m = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", str(meta.get("document_date") or ""))
     # the parser sometimes takes «Магистраль № 3»: only real letter numbers (01-19-12716/25) are kept
-    return {"text_ok": True, "items": [x for x in items if x], "number": number if _GOOD_NUMBER.match(number) else ""}
+    return {"text_ok": True, "items": [x for x in items if x], "number": number if _GOOD_NUMBER.match(number) else "",
+            "date": f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else None}
 
 
 # ------------------------------------------------------------------- repeats
@@ -311,6 +324,9 @@ class Remarks:
             self._conn.executescript(SCHEMA)
             if "board" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(remark_sheets)")}:
                 self._conn.execute("ALTER TABLE remark_sheets ADD COLUMN board TEXT NOT NULL DEFAULT ''")
+            if "title" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(remark_sheets)")}:
+                self._rebuild_sheets()
+            self._conn.execute("CREATE INDEX IF NOT EXISTS remark_sheets_doc ON remark_sheets(doc_id)")
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(remark_items)")}
             if "repeat" not in cols:
                 self._conn.execute("ALTER TABLE remark_items ADD COLUMN repeat TEXT NOT NULL DEFAULT ''")
@@ -322,13 +338,40 @@ class Remarks:
                 self._conn.execute("ALTER TABLE remark_items ADD COLUMN todos TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
+    def _rebuild_sheets(self) -> None:
+        """08.12: doc_id loses NOT NULL and UNIQUE (many sheets per letter, uploaded letters) — SQLite rebuilds the table."""
+        old = [r["name"] for r in self._conn.execute("PRAGMA table_info(remark_sheets)")]
+        create = SCHEMA.split("CREATE TABLE IF NOT EXISTS remark_items")[0]
+        create = create.replace("CREATE TABLE IF NOT EXISTS remark_sheets", "CREATE TABLE remark_sheets_new")
+        self._conn.commit()
+        self._conn.execute("PRAGMA foreign_keys=OFF")
+        self._conn.execute(create)
+        cols = ",".join(c for c in old if c in SHEET_COLS)
+        self._conn.execute(f"INSERT INTO remark_sheets_new({cols}) SELECT {cols} FROM remark_sheets")
+        self._conn.execute("DROP TABLE remark_sheets")
+        self._conn.execute("ALTER TABLE remark_sheets_new RENAME TO remark_sheets")
+        self._conn.commit()
+        log.info("remark_sheets: many sheets per letter")
+
     def sheet(self, sid: int) -> dict | None:
         row = self._conn.execute("SELECT * FROM remark_sheets WHERE id=?", (sid,)).fetchone()
         return dict(row) if row else None
 
     def sheet_for_doc(self, doc_id: int) -> dict | None:
-        row = self._conn.execute("SELECT * FROM remark_sheets WHERE doc_id=?", (doc_id,)).fetchone()
+        """The main sheet of a letter: the first one; it is the one the catalog and «Сроки» show (08.12)."""
+        row = self._conn.execute("SELECT * FROM remark_sheets WHERE doc_id=? ORDER BY id LIMIT 1", (doc_id,)).fetchone()
         return dict(row) if row else None
+
+    def siblings(self, sheet: dict) -> list[dict]:
+        """The sheets made from the same letter (catalog letter or the same uploaded PDF), this one included."""
+        if sheet.get("doc_id"):
+            rows = self._conn.execute("SELECT id, title FROM remark_sheets WHERE doc_id=? ORDER BY id", (sheet["doc_id"],))
+        elif sheet.get("file_sha"):
+            rows = self._conn.execute("SELECT id, title FROM remark_sheets WHERE doc_id IS NULL AND file_sha=? ORDER BY id",
+                                      (sheet["file_sha"],))
+        else:
+            return [{"id": sheet["id"], "title": sheet.get("title") or ""}]
+        return [dict(r) for r in rows]
 
     def items(self, sid: int) -> list[dict]:
         rows = self._conn.execute("SELECT * FROM remark_items WHERE sheet_id=? ORDER BY pos", (sid,)).fetchall()
@@ -345,29 +388,68 @@ class Remarks:
             out.append(d)
         return out
 
-    def summary(self) -> dict[int, dict]:
-        """doc_id → {sheet_id, total, done}: for the letters list and «Сроки»."""
+    def counts(self) -> dict[int, dict]:
+        """sheet id → {total, done, todo}."""
         rows = self._conn.execute(
-            "SELECT s.id, s.doc_id, COUNT(i.id) AS total, "
+            "SELECT s.id, COUNT(i.id) AS total, "
             "SUM(CASE WHEN i.status IN ('done','disagree') THEN 1 ELSE 0 END) AS done, "
             "SUM(CASE WHEN i.status='todo' THEN 1 ELSE 0 END) AS todo "
             "FROM remark_sheets s LEFT JOIN remark_items i ON i.sheet_id=s.id GROUP BY s.id").fetchall()
-        return {r["doc_id"]: {"sheet_id": r["id"], "total": r["total"], "done": r["done"] or 0, "todo": r["todo"] or 0}
-                for r in rows}
+        return {r["id"]: {"total": r["total"], "done": r["done"] or 0, "todo": r["todo"] or 0} for r in rows}
+
+    def summary(self) -> dict[int, dict]:
+        """doc_id → {sheet_id, total, done}: for the letters list and «Сроки» — the main (first) sheet only."""
+        counts = self.counts()
+        out: dict[int, dict] = {}
+        for r in self._conn.execute("SELECT id, doc_id FROM remark_sheets WHERE doc_id IS NOT NULL ORDER BY id"):
+            if r["doc_id"] not in out:
+                out[r["doc_id"]] = {"sheet_id": r["id"], **counts.get(r["id"], {"total": 0, "done": 0, "todo": 0})}
+        return out
 
     def sheets(self) -> list[dict]:
         return [dict(r) for r in self._conn.execute("SELECT * FROM remark_sheets").fetchall()]
 
-    def create(self, doc_id: int, parsed: dict, letter_date: str | None) -> int:
+    def create(self, doc_id: int | None, parsed: dict, letter_date: str | None, title: str = "",
+               own: dict | None = None, items: list[dict] | None = None) -> int:
+        """own: an uploaded letter (08.12) — project_type, project_name, project_key, org_code, file_sha, file_name."""
         now = _now()
+        own = own or {}
+        keys = ("project_type", "project_name", "project_key", "org_code", "file_sha", "file_name")
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO remark_sheets(doc_id,letter_no,letter_date,text_ok,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                (doc_id, parsed["number"], letter_date, 1 if parsed["text_ok"] else 0, now, now))
+                "INSERT INTO remark_sheets(doc_id,title," + ",".join(keys) + ",letter_no,letter_date,text_ok,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (doc_id, title, *(own.get(k) or None for k in keys), parsed["number"], letter_date,
+                 1 if parsed["text_ok"] else 0, now, now))
             sid = cur.lastrowid
-            self._write_items(sid, [{"remark": t} for t in parsed["items"]])
+            self._write_items(sid, items if items is not None else [{"remark": t} for t in parsed["items"]])
             self._conn.commit()
         return sid
+
+    def copy(self, sid: int, positions: list[int], title: str) -> int:
+        """A new sheet of the same letter with the picked items, answers and notes included (08.12)."""
+        sheet = self.sheet(sid)
+        if not sheet:
+            raise HTTPException(404, "Лист замечаний не найден")
+        wanted = set(positions)
+        items = [it for it in self.items(sid) if it["pos"] in wanted]
+        if not items:
+            raise HTTPException(400, "Отметьте пункты для нового листа")
+        for it in items:
+            it["repeat"] = None
+        new = self.create(sheet["doc_id"], {"number": sheet["letter_no"], "text_ok": sheet["text_ok"]},
+                          sheet["letter_date"], title, own=sheet, items=items)
+        with self._lock:
+            self._conn.execute("UPDATE remark_sheets SET board=? WHERE id=?", (sheet.get("board") or "", new))
+            self._conn.commit()
+        return new
+
+    def expired(self, days: int = WORK_DAYS) -> list[dict]:
+        """Uploaded sheets with no project, older than the term («Рабочие замечания», 08.12)."""
+        limit = (datetime.now(timezone.utc).astimezone() - timedelta(days=days)).isoformat(timespec="seconds")
+        rows = self._conn.execute(
+            "SELECT * FROM remark_sheets WHERE doc_id IS NULL AND COALESCE(project_name,'')='' AND created_at < ?", (limit,))
+        return [dict(r) for r in rows]
 
     def _write_items(self, sid: int, items: list[dict]) -> None:
         self._conn.execute("DELETE FROM remark_items WHERE sheet_id=?", (sid,))
@@ -397,7 +479,8 @@ class Remarks:
                 raise HTTPException(404, "Лист замечаний не найден")
             if version and version != sheet["updated_at"]:
                 raise HTTPException(409, "Лист изменил кто-то другой — обновите страницу, ваши последние правки не сохранены")
-            sets = {k: fields[k] for k in ("letter_no", "letter_date", "board") if k in fields}
+            sets = {k: fields[k] for k in ("letter_no", "letter_date", "board", "title", "project_type", "project_name",
+                                           "project_key", "org_code") if k in fields}
             sets["updated_at"] = _now()
             if sets["updated_at"] == sheet["updated_at"]:          # two saves within a second
                 sets["updated_at"] = sets["updated_at"][:19] + ".1" + sets["updated_at"][19:]
@@ -422,10 +505,8 @@ class Remarks:
             self._conn.commit()
 
     def remap_doc(self, old_id: int, new_id: int) -> None:
-        """The letter got a new id in the catalog (renamed on the PC): the sheet stays with it."""
+        """The letter got a new id in the catalog (renamed on the PC): its sheets stay with it."""
         with self._lock:
-            if self.sheet_for_doc(new_id):        # the new id has its own sheet already: keep both apart
-                return
             self._conn.execute("UPDATE remark_sheets SET doc_id=? WHERE doc_id=?", (new_id, old_id))
             self._conn.commit()
 
@@ -439,7 +520,7 @@ class Remarks:
         like = f'%"{sha}"%'
         return self._conn.execute(
             "SELECT 1 FROM remark_items WHERE answer_images LIKE ? OR note_images LIKE ? "
-            "UNION SELECT 1 FROM remark_sheets WHERE board LIKE ? LIMIT 1", (like, like, like)
+            "UNION SELECT 1 FROM remark_sheets WHERE board LIKE ? OR file_sha=? LIMIT 1", (like, like, like, sha)
         ).fetchone() is not None
 
 
@@ -586,6 +667,69 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
     store = Remarks(state.store._conn, state.store._lock)
     state.remarks = store
 
+    def org_name(code: str | None) -> str | None:
+        cfg = getattr(state, "config", None)
+        return next((c.name for c in (cfg.committees if cfg else []) if c.code == code), None) if code else None
+
+    def doc_of(sheet: dict) -> dict:
+        """The letter of a sheet: from the catalog, or put together from an uploaded one (08.12)."""
+        if sheet.get("doc_id"):
+            return state.store.document_any(sheet["doc_id"]) or {}
+        return {"id": None, "own": True, "file_name": sheet.get("file_name"), "project_type": sheet.get("project_type"),
+                "project_name": sheet.get("project_name"), "project_key": sheet.get("project_key"), "stage": None,
+                "org_code": sheet.get("org_code"), "org_name": org_name(sheet.get("org_code")),
+                "doc_date": sheet.get("letter_date")}
+
+    def expires_at(sheet: dict) -> str | None:
+        if sheet.get("doc_id") or sheet.get("project_name"):
+            return None
+        return (datetime.fromisoformat(sheet["created_at"]) + timedelta(days=WORK_DAYS)).date().isoformat()
+
+    def drop_expired() -> int:
+        gone = store.expired()
+        for sh in gone:
+            store.delete(sh["id"])
+            if sh.get("file_sha") and hasattr(state, "purge_blob"):
+                state.purge_blob(sh["file_sha"])
+            log.info("рабочий лист замечаний #%s удалён: прошло %s дней", sh["id"], WORK_DAYS)
+        return len(gone)
+
+    drop_expired()
+
+    def sheet_or_404(sid: int) -> dict:
+        sheet = store.sheet(sid)
+        if not sheet:
+            raise HTTPException(404, "Лист замечаний не найден")
+        return sheet
+
+    def sheet_file(sheet: dict) -> Path:
+        if sheet.get("doc_id"):
+            return letter_path(doc_or_404(sheet["doc_id"]))
+        path = blob_path(sheet.get("file_sha") or "")
+        if not path:
+            raise HTTPException(410, "Файл письма не найден на сервере")
+        return path
+
+    def project_of(key: str | None) -> dict:
+        """project_key → type and name, from the catalog's projects; empty — no project."""
+        if not key:
+            return {"project_type": None, "project_name": None, "project_key": None}
+        p = next((x for x in state.store.projects() if x["project_key"] == key), None)
+        if not p:
+            raise HTTPException(400, "Проект не найден")
+        return {"project_type": p["project_type"], "project_name": p["project_name"], "project_key": key}
+
+    def sheet_name(sheet: dict, doc: dict, notes) -> str:
+        """The Word file: the sheet's title when it has one, else the usual short name."""
+        if sheet.get("title"):
+            name = re.sub(r'[\\/:*?"<>|]+', "_", sheet["title"]).strip(" .")[:110]
+            tail = "" if notes == 1 or notes is True else " посл прим" if notes == 2 else " без прим"
+            if name:
+                return name + tail + ".docx"
+        return word_name("answers", [{"project_type": doc.get("project_type"), "project_name": doc.get("project_name"),
+                                      "stage": doc.get("stage"), "org": doc.get("org_code"),
+                                      "letter_date": sheet.get("letter_date")}], notes)
+
     def doc_or_404(doc_id: int) -> dict:
         doc = state.store.document_any(doc_id)
         if not doc or doc.get("hidden"):
@@ -602,7 +746,7 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
 
     def doc_brief(doc: dict) -> dict:
         return {k: doc.get(k) for k in ("id", "file_name", "project_type", "project_name", "project_key", "stage",
-                                        "org_code", "org_name", "decision_label", "decision_kind", "doc_date", "mtime")}
+                                        "org_code", "org_name", "decision_label", "decision_kind", "doc_date", "mtime", "own")}
 
     def blob_path(sha: str):
         if re.fullmatch(r"[0-9a-f]{64}", sha or "") and state.blobs.has(sha):
@@ -612,10 +756,12 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
     def earlier_sheets(sheet_id: int | None, doc: dict, letter_date: str | None) -> list[dict]:
         """Sheets of the same committee and project, from letters before this one (older first)."""
         out = []
+        if not doc.get("project_name"):
+            return out                          # a working sheet without a project: nothing to compare with
         for sh in store.sheets():
             if sh["id"] == sheet_id:
                 continue
-            other = state.store.document_any(sh["doc_id"]) or {}
+            other = doc_of(sh)
             if (other.get("org_code") != doc.get("org_code") or other.get("project_name") != doc.get("project_name")
                     or (other.get("project_type") or "") != (doc.get("project_type") or "")):
                 continue
@@ -640,42 +786,57 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
                 "next_sent_at": nxt["sent_at"] if nxt else None, "next_release_id": nxt.get("release_id") if nxt else None}
 
     def full(sid: int, role: str) -> dict:
-        sheet = store.sheet(sid)
-        if not sheet:
-            raise HTTPException(404, "Лист замечаний не найден")
-        doc = state.store.document_any(sheet["doc_id"]) or {}
+        sheet = sheet_or_404(sid)
+        doc = doc_of(sheet)
         sheet["board"] = board_of(sheet.get("board"))
+        sheet["expires_at"] = expires_at(sheet)
+        siblings = store.siblings(sheet)
+        sheet["main"] = bool(sheet["doc_id"]) and siblings[0]["id"] == sid
+        # every user reads and edits the remarks (08.12); deleting a whole sheet — the admin
         return {"sheet": sheet, "doc": doc_brief(doc), "items": store.items(sid), "statuses": STATUSES,
-                "sending": rounds(sheet["doc_id"]),
-                "can_edit": role in ("admin", "editor"), "can_delete": role == "admin"}
+                "sending": rounds(sheet["doc_id"]) if sheet["doc_id"] else {}, "siblings": siblings,
+                "choices": choices() if not sheet["doc_id"] else None, "work_days": WORK_DAYS,
+                "can_edit": True, "can_delete": role == "admin"}
+
+    def choices() -> dict:
+        """What an uploaded letter's project and committee are picked from."""
+        cfg = getattr(state, "config", None)
+        return {"projects": [{"project_key": p["project_key"], "project_type": p["project_type"],
+                              "project_name": p["project_name"]} for p in state.store.projects()],
+                "committees": [{"code": c.code, "name": c.name} for c in (cfg.committees if cfg else []) if c.active]}
 
     @api.get("/api/remarks")
     def listing(role: str = Depends(require_viewer)):
+        drop_expired()
         out = []
-        summary = store.summary()
-        for doc_id, s in summary.items():
-            doc = state.store.document_any(doc_id)
-            if not doc or doc.get("hidden"):
+        counts = store.counts()
+        mains = {s["sheet_id"] for s in store.summary().values()}
+        for sheet in store.sheets():
+            doc = doc_of(sheet)
+            if sheet["doc_id"] and (not doc or doc.get("hidden")):
                 continue
-            sheet = store.sheet(s["sheet_id"])
-            out.append({**s, "doc": doc_brief(doc), "letter_no": sheet["letter_no"], "letter_date": sheet["letter_date"],
+            out.append({"sheet_id": sheet["id"], **counts.get(sheet["id"], {"total": 0, "done": 0, "todo": 0}),
+                        "doc": doc_brief(doc), "title": sheet.get("title") or "", "own": not sheet["doc_id"],
+                        "main": sheet["id"] in mains, "expires_at": expires_at(sheet),
+                        "letter_no": sheet["letter_no"], "letter_date": sheet["letter_date"],
                         "text_ok": bool(sheet["text_ok"]), "updated_at": sheet["updated_at"]})
-        out.sort(key=lambda x: x["letter_date"] or "", reverse=True)
-        return {"sheets": out, "can_edit": role in ("admin", "editor"), "can_delete": role == "admin"}
+        out.sort(key=lambda x: (x["letter_date"] or "", -x["sheet_id"]), reverse=True)
+        return {"sheets": out, "can_edit": True, "can_delete": role == "admin", "work_days": WORK_DAYS, **choices()}
 
     @api.post("/api/remarks")
-    def create(payload: dict = Body(...), role: str = Depends(require_editor)):
+    def create(payload: dict = Body(...), role: str = Depends(require_viewer)):
+        """The letter's sheet; with "new": one more sheet of it, under its own title (08.12)."""
         try:
             doc_id = int(payload.get("doc_id"))
         except (TypeError, ValueError):
             raise HTTPException(400, "Не указано письмо") from None
         have = store.sheet_for_doc(doc_id)
-        if have:
+        if have and not payload.get("new"):
             return {"id": have["id"], "created": False}
         doc = doc_or_404(doc_id)
         parsed = parse_letter(letter_path(doc))
         letter_date = (doc.get("doc_date") or doc.get("mtime") or "")[:10] or None
-        sid = store.create(doc_id, parsed, letter_date)
+        sid = store.create(doc_id, parsed, letter_date, str(payload.get("title") or "").strip()[:200] if have else "")
         items = store.items(sid)
         found = find_repeats(items, earlier_sheets(sid, doc, letter_date))
         if found:
@@ -683,13 +844,74 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
         log.info("лист замечаний #%s: %s, пунктов %s, повторных %s", sid, doc.get("file_name"), len(items), found)
         return {"id": sid, "created": True, "text_ok": parsed["text_ok"], "count": len(items), "repeats": found}
 
+    @api.post("/api/remarks/upload")
+    async def upload_letter(file: UploadFile = File(...), title: str = Form(""), project_key: str = Form(""),
+                            org_code: str = Form(""), role: str = Depends(require_viewer)):
+        """A letter of one's own (08.12): only a PDF; it lives in «Замечания» only — not among the letters,
+        not in «Сроки». Without a project it is a working sheet, kept WORK_DAYS days."""
+        data = await file.read(MAX_LETTER + 1)
+        if len(data) > MAX_LETTER:
+            raise HTTPException(400, "Файл больше 100 МБ")
+        if not data.startswith(b"%PDF"):
+            raise HTTPException(400, "Только PDF")
+        own = project_of(project_key.strip() or None)
+        code = org_code.strip()
+        if code and not org_name(code):
+            raise HTTPException(400, "Комитет не найден")
+        name = Path(file.filename or "письмо.pdf").name[:200]
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(data)
+        try:
+            sha, _size, _new = state.blobs.put(Path(tmp.name))
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        parsed = parse_letter(state.blobs.path(sha))
+        title = title.strip()[:200] or Path(name).stem
+        sid = store.create(None, parsed, parsed.get("date") or datetime.now().date().isoformat(), title,
+                           own={**own, "org_code": code or None, "file_sha": sha, "file_name": name})
+        items = store.items(sid)
+        found = find_repeats(items, earlier_sheets(sid, doc_of(store.sheet(sid)), parsed.get("date")))
+        if found:
+            store.set_items(sid, items)
+        log.info("свой лист замечаний #%s: %s, пунктов %s", sid, name, len(items))
+        return {"id": sid, "created": True, "text_ok": parsed["text_ok"], "count": len(items), "repeats": found}
+
+    @api.post("/api/remarks/{sid}/sibling")
+    def sibling(sid: int, payload: dict = Body(...), role: str = Depends(require_viewer)):
+        """One more sheet of this sheet's letter, cut anew, under its own title (08.12)."""
+        sheet = sheet_or_404(sid)
+        title = str(payload.get("title") or "").strip()[:200]
+        if not title:
+            raise HTTPException(400, "Укажите название нового листа")
+        parsed = parse_letter(sheet_file(sheet))
+        new = store.create(sheet["doc_id"], {**parsed, "number": parsed["number"] or sheet["letter_no"]},
+                           sheet["letter_date"], title, own=sheet)
+        return {"id": new, "text_ok": parsed["text_ok"], "count": len(store.items(new))}
+
+    @api.post("/api/remarks/{sid}/split")
+    def split(sid: int, payload: dict = Body(...), role: str = Depends(require_viewer)):
+        """The ticked items to a new sheet of the same letter, with their answers, notes and things to do (08.12)."""
+        try:
+            positions = [int(x) for x in payload.get("positions") or []]
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Неверный список пунктов") from None
+        title = str(payload.get("title") or "").strip()[:200]
+        if not title:
+            raise HTTPException(400, "Укажите название нового листа")
+        return {"id": store.copy(sid, positions, title)}
+
+    @api.get("/remarks/{sid}/letter/{name}")
+    def letter_file(sid: int, name: str, role: str = Depends(require_viewer)):
+        """The letter of a sheet, catalog or uploaded."""
+        path = sheet_file(sheet_or_404(sid))
+        return FileResponse(path, media_type="application/pdf", headers={
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(name)}", "X-Content-Type-Options": "nosniff"})
+
     @api.post("/api/remarks/{sid}/repeats")
-    def repeats(sid: int, role: str = Depends(require_editor)):
+    def repeats(sid: int, role: str = Depends(require_viewer)):
         """Look for repeats again (e.g. the earlier letter was answered later). Filled answers stay."""
-        sheet = store.sheet(sid)
-        if not sheet:
-            raise HTTPException(404, "Лист замечаний не найден")
-        doc = doc_or_404(sheet["doc_id"])
+        sheet = sheet_or_404(sid)
+        doc = doc_of(sheet)
         items = store.items(sid)
         for it in items:
             it["repeat"] = None
@@ -702,7 +924,7 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
         return full(sid, role)
 
     @api.put("/api/remarks/{sid}")
-    def save(sid: int, payload: dict = Body(...), role: str = Depends(require_editor)):
+    def save(sid: int, payload: dict = Body(...), role: str = Depends(require_viewer)):
         items = payload.get("items")
         if items is not None and not isinstance(items, list):
             raise HTTPException(400, "Неверный список пунктов")
@@ -724,6 +946,19 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
                 b["blocks"] = [x for x in b["blocks"]
                                if isinstance(x, dict) and (x.get("t") != "img" or blob_path(str(x.get("sha", ""))))]
             fields["board"] = json.dumps(board_of(b), ensure_ascii=False)
+        if "title" in payload:
+            fields["title"] = str(payload["title"] or "").strip()[:200]
+        if "project_key" in payload or "org_code" in payload:
+            sheet = sheet_or_404(sid)
+            if sheet["doc_id"]:
+                raise HTTPException(400, "Проект и комитет письма из каталога правятся в «Письмах»")
+            if "project_key" in payload:
+                fields.update(project_of(str(payload["project_key"] or "").strip() or None))
+            if "org_code" in payload:
+                code = str(payload["org_code"] or "").strip()
+                if code and not org_name(code):
+                    raise HTTPException(400, "Комитет не найден")
+                fields["org_code"] = code or None
         if "letter_no" in payload:
             fields["letter_no"] = str(payload["letter_no"] or "").strip()[:100]
         if "letter_date" in payload:
@@ -733,21 +968,21 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
         return {"version": sheet["updated_at"]}
 
     @api.post("/api/remarks/{sid}/reparse")
-    def reparse(sid: int, role: str = Depends(require_editor)):
-        sheet = store.sheet(sid)
-        if not sheet:
-            raise HTTPException(404, "Лист замечаний не найден")
-        parsed = parse_letter(letter_path(doc_or_404(sheet["doc_id"])))
+    def reparse(sid: int, role: str = Depends(require_viewer)):
+        parsed = parse_letter(sheet_file(sheet_or_404(sid)))
         store.replace_items(sid, parsed)
         return full(sid, role)
 
     @api.delete("/api/remarks/{sid}")
     def delete(sid: int, role: str = Depends(require_admin)):
+        sheet = sheet_or_404(sid)
         store.delete(sid)
+        if sheet.get("file_sha") and hasattr(state, "purge_blob"):
+            state.purge_blob(sheet["file_sha"])
         return {"ok": True}
 
     @api.post("/api/remarks-images")
-    async def upload_image(file: UploadFile = File(...), role: str = Depends(require_editor)):
+    async def upload_image(file: UploadFile = File(...), role: str = Depends(require_viewer)):
         data = await file.read(MAX_IMAGE + 1)
         if len(data) > MAX_IMAGE:
             raise HTTPException(400, "Картинка больше 10 МБ")
@@ -788,7 +1023,7 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
             sheet = store.sheet(sid)
             if not sheet:
                 raise HTTPException(404, f"Лист {sid} не найден")
-            sheets.append({"sheet": sheet, "doc": state.store.document_any(sheet["doc_id"]) or {}, "items": store.items(sid)})
+            sheets.append({"sheet": sheet, "doc": doc_of(sheet), "items": store.items(sid)})
         return build_summary(sheets)
 
     @api.get("/api/remarks-summary")
@@ -828,24 +1063,23 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
                 sheet = store.sheet(sid)
                 if not sheet:
                     raise HTTPException(404, f"Лист {sid} не найден")
-                doc = state.store.document_any(sheet["doc_id"]) or {}
+                doc = doc_of(sheet)
                 projects.add(" ".join(x for x in (doc.get("project_type"), doc.get("project_name")) if x))
-                name = word_name("answers", [{"project_type": doc.get("project_type"), "project_name": doc.get("project_name"),
-                                              "stage": doc.get("stage"), "org": doc.get("org_code"),
-                                              "letter_date": sheet.get("letter_date")}], notes)
+                name = sheet_name(sheet, doc, notes)
                 base, n = name, 2
                 while name in used:                       # two letters of one committee on one day
                     name = base[:-5] + f" ({n}).docx"
                     n += 1
                 used.add(name)
                 z.writestr(name, build_word(sheet, doc, store.items(sid), blob_path, notes))
-        title = ("Ответы " + projects.pop() if len(projects) == 1 else f"Ответы {len(wanted)} листов") \
+        one = projects.pop() if len(projects) == 1 else ""
+        title = ("Ответы " + one if one else f"Ответы {len(wanted)} листов") \
             + ("" if notes == 1 else " посл прим" if notes == 2 else " без прим") + ".zip"
         return StreamingResponse(io.BytesIO(buf.getvalue()), media_type="application/zip",
                                  headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(title)}"})
 
     @api.post("/api/remarks/fill-duplicates")
-    def fill_duplicates(payload: dict = Body(...), role: str = Depends(require_editor)):
+    def fill_duplicates(payload: dict = Body(...), role: str = Depends(require_viewer)):
         """Ticked sheets of one project: alike items (≥ 90 %) get the answer / note from a filled one (27.11).
 
         Only empty answers and notes are filled; the newest filled one is the source. The status goes
@@ -866,7 +1100,7 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
             sheet = store.sheet(sid)
             if not sheet:
                 raise HTTPException(404, f"Лист {sid} не найден")
-            sheets.append({"sheet": sheet, "doc": state.store.document_any(sheet["doc_id"]) or {}, "items": store.items(sid)})
+            sheets.append({"sheet": sheet, "doc": doc_of(sheet), "items": store.items(sid)})
         if len({(s["doc"].get("project_type"), s["doc"].get("project_name")) for s in sheets}) > 1:
             raise HTTPException(400, "Дубли ищутся в листах одного проекта")
         items = {s["sheet"]["id"]: s["items"] for s in sheets}
@@ -908,11 +1142,9 @@ def register_remark_routes(api: FastAPI, state, require_viewer, require_editor, 
         sheet = store.sheet(sid)
         if not sheet:
             raise HTTPException(404, "Лист замечаний не найден")
-        doc = state.store.document_any(sheet["doc_id"]) or {}
+        doc = doc_of(sheet)
         data = build_word(sheet, doc, store.items(sid), blob_path, notes)
-        name = word_name("answers", [{"project_type": doc.get("project_type"), "project_name": doc.get("project_name"),
-                                      "stage": doc.get("stage"), "org": doc.get("org_code"),
-                                      "letter_date": sheet.get("letter_date")}], notes)
+        name = sheet_name(sheet, doc, notes)
         return StreamingResponse(io.BytesIO(data),
                                  media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                                  headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})

@@ -1228,3 +1228,25 @@ label.rm-todo { cursor: pointer; }
   background: #fff; color: var(--fg); border: 1px solid var(--fg); font-size: 20px; padding: 0; z-index: 121; }
 .rm-viewer-x { right: 12px; }
 .rm-viewer-tab { right: 56px; text-decoration: none; }
+
+/* own letters, several sheets of one letter (08.12) */
+.rm-warn { margin: 6px 0; padding: 6px 10px; border-left: 3px solid #c77700; background: #fff6e5; font-size: 12px; color: var(--fg); }
+.rm-work td { background: #fffaf0; }
+.rm-upload input[type=text], .rm-upload select { width: 100%; max-width: none; }
+#rm-sheet-title { width: 320px; max-width: 70vw; }
+.rm-siblings a, .rm-siblings b { margin-right: 10px; }
+
+/* the remarks as a real table: every cell framed, in reading and editing (08.12) */
+@media (min-width: 901px) {
+  #rm-items .rm-row { gap: 0; padding: 0; border-bottom: 0; align-items: stretch; }
+  #rm-items .rm-row > * { min-width: 0; padding: 6px 8px; border-right: 1px solid #b9b9b4; border-bottom: 1px solid #b9b9b4; }
+  #rm-items .rm-row > :first-child { border-left: 1px solid #b9b9b4; }
+  #rm-items .rm-headrow > * { border-top: 1px solid var(--fg); border-bottom: 1px solid var(--fg); background: #f4f4f1; padding: 7px 8px; }
+  #rm-items .rm-headrow { background: transparent; }
+  #rm-items .rm-headrow .rm-col-handle { right: -5px; }
+  #rm-items .rm-row .rm-no { padding-top: 10px; }
+}
+@media (max-width: 900px) {
+  #rm-items .rm-row { border: 1px solid #b9b9b4; border-top: 0; padding: 8px; }
+  #rm-items .rm-row:nth-child(2) { border-top: 1px solid #b9b9b4; }
+}

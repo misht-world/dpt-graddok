@@ -59,7 +59,8 @@ async function save() {
   try {
     const r = await api('/api/remarks/' + sid, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ version: S.version, letter_no: $('rm-no') ? $('rm-no').value : S.sheet.letter_no,
-        letter_date: date || S.sheet.letter_date, items: S.items, board: S.board }) });
+        letter_date: date || S.sheet.letter_date, items: S.items, board: S.board, title: S.sheet.title || '',
+        ...(S.doc.own ? { project_key: S.sheet.project_key || '', org_code: S.sheet.org_code || '' } : {}) }) });
     S.version = r.version;
     status('Сохранено ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }), 'ok');
   } catch (err) {
@@ -286,6 +287,7 @@ function eventLabel(ev) { return `${(S.eventKinds || {})[ev.kind] || 'событ
 
 // the events of this sheet's project, newest first
 function projectEvents() {
+  if (!S.doc.project_name) return [];
   return (S.events || []).filter((e) => e.project_name === S.doc.project_name
     && (e.project_type || '') === (S.doc.project_type || ''));
 }
@@ -309,7 +311,7 @@ function eventMenu(anchor, entry, redraw) {
     b.addEventListener('click', async (e) => { e.stopPropagation(); menu.remove(); try { await fn(); } catch (err) { alert(err.message); } });
     menu.append(b);
   };
-  add('+ новое совещание на ' + fmtDate(entry.d || todayIso()), async () => {
+  if (S.canEvents) add('+ новое совещание на ' + fmtDate(entry.d || todayIso()), async () => {
     const ev = await createEvent(entry.d || todayIso(), (entryText(entry) || 'Совещание').slice(0, 200));
     entry.ev = ev.id;
     entry.d = ev.event_date;
@@ -667,6 +669,8 @@ function renderPicked() {
   if (d) { d.disabled = n < 1; d.lastChild.textContent = n ? `Удалить отмеченные (${n})` : 'Удалить отмеченные'; }
   const w = $('rm-entrysel');
   if (w) { w.disabled = n < 1; w.lastChild.textContent = n ? `Запись в отмеченные (${n})` : 'Запись в отмеченные'; }
+  const t = $('rm-tosheet');
+  if (t) { t.disabled = n < 1; t.lastChild.textContent = n ? `В новый лист (${n})` : 'В новый лист'; }
 }
 
 function mergePicked() {
@@ -697,7 +701,7 @@ function entryToPicked() {
   const text = el('textarea', { rows: '3', placeholder: 'Что произошло: например, «Совещание в КТ: договорились…»' });
   const evSel = el('select', {}, [
     el('option', { value: '', text: 'не связывать' }),
-    el('option', { value: 'new', text: '+ новое совещание (ромбик на план-графике)' }),
+    S.canEvents ? el('option', { value: 'new', text: '+ новое совещание (ромбик на план-графике)' }) : null,
     ...projectEvents().slice(0, 20).map((e) => el('option', { value: String(e.id), text: `${eventLabel(e)}: ${e.text.slice(0, 60)}` })),
   ]);
   evSel.addEventListener('change', () => {
@@ -778,6 +782,7 @@ function renderCounts() {
 // which sending this letter answers (from «Сроки») and whether the answer has gone back
 function roundLine() {
   const s = S.sending;
+  if (S.doc.own) return '';                    // an uploaded letter is not in «Сроки»
   if (!s || !s.round) return el('p', { class: 'sub', text: 'В «Сроках» нет отправки, на которую это письмо — ответ.' });
   const parts = [`Ответ на отправку ${fmtDate(s.sent_at)} (круг ${s.round})`];
   parts.push(s.next_sent_at ? `ответ на замечания отправлен ${fmtDate(s.next_sent_at)} (круг ${s.round + 1})`
@@ -813,22 +818,98 @@ function renderBoard() {
   box.replaceChildren(el('section', { class: 'rm-board' + (open ? ' open' : '') }, parts));
 }
 
+// Another sheet of the same letter (08.12): the letter cut anew, or the ticked items with what is written in them
+async function newSheet(fromPicked) {
+  const picked = S.items.filter((x) => S.picked.has(x));
+  if (fromPicked && !picked.length) return;
+  const title = prompt(fromPicked ? `Название нового листа — в него перейдут отмеченные пункты (${picked.length}) с ответами, примечаниями и делами:`
+    : 'Название нового листа из этого письма (письмо будет разобрано заново, этот лист не меняется):', '');
+  if (title === null) return;
+  if (!title.trim()) { alert('Нужно название — по нему листы одного письма различаются'); return; }
+  try {
+    if (S.dirty) { clearTimeout(S.timer); await save(); }
+    const r = fromPicked
+      ? await api(`/api/remarks/${sid}/split`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title.trim(), positions: picked.map((x) => S.items.indexOf(x) + 1) }) })
+      : await api(`/api/remarks/${sid}/sibling`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title.trim() }) });
+    location.href = '/remarks?id=' + r.id;
+  } catch (err) { alert(err.message); }
+}
+
+const letterUrl = () => S.doc.own ? `/remarks/${sid}/letter/` + encodeURIComponent(S.doc.file_name || 'письмо.pdf')
+  : '/file/' + S.doc.id + '/' + encodeURIComponent(S.doc.file_name || 'file');
+
+// the sheet's title, the other sheets of the letter; an uploaded letter — its project and committee picked here (08.12)
+function sheetLine() {
+  const parts = [];
+  const title = el('input', { type: 'text', id: 'rm-sheet-title', value: S.sheet.title || '', maxlength: '200',
+    placeholder: S.siblings.length > 1 ? 'название листа' : 'название листа (по желанию)', readonly: !S.canEdit });
+  title.addEventListener('input', () => { S.sheet.title = title.value; changed(); });
+  parts.push(el('span', {}, [el('span', { class: 'k', text: 'Лист' }), title]));
+  if (S.siblings.length > 1) {
+    parts.push(el('span', { class: 'rm-siblings' }, [el('span', { class: 'k', text: 'Листы письма' }),
+      ...S.siblings.map((x, i) => x.id === S.sheet.id
+        ? el('b', { text: x.title || (i === 0 && !S.doc.own ? 'основной' : 'лист ' + (i + 1)) })
+        : el('a', { href: '/remarks?id=' + x.id, text: x.title || (i === 0 && !S.doc.own ? 'основной' : 'лист ' + (i + 1)) }))]));
+  }
+  const line = [el('div', { class: 'rm-meta' }, parts)];
+  if (S.doc.own) line.push(el('p', { class: 'sub', text: 'Своё письмо: лист только в «Замечаниях» — в «Письма», «Сроки» и на план-график не попадает.' }));
+  else if (!S.sheet.main) line.push(el('p', { class: 'sub', text: 'Дополнительный лист: в «Письмах» и «Сроках» показан основной лист этого письма.' }));
+  if (S.doc.own && !S.sheet.project_key) {
+    line.push(el('div', { class: 'rm-warn', text: `Лист без проекта — «Рабочие замечания»: будет удалён `
+      + (S.sheet.expires_at ? fmtDate(S.sheet.expires_at) : `через ${S.workDays} дней`)
+      + '. Чтобы сохранить его, укажите проект (кнопка «Редактировать»).' }));
+  }
+  return line;
+}
+
+function pickers() {
+  const c = S.choices || { projects: [], committees: [] };
+  const project = el('select', { disabled: !S.canEdit }, [el('option', { value: '', text: '— без проекта' }),
+    ...c.projects.map((p) => el('option', { value: p.project_key, text: [p.project_type, p.project_name].filter(Boolean).join(' · ') }))]);
+  project.value = S.sheet.project_key || '';
+  const org = el('select', { disabled: !S.canEdit }, [el('option', { value: '', text: '—' }),
+    ...c.committees.map((x) => el('option', { value: x.code, text: x.code }))]);
+  org.value = S.sheet.org_code || '';
+  project.addEventListener('change', async () => {
+    const p = c.projects.find((x) => x.project_key === project.value);
+    Object.assign(S.sheet, { project_key: project.value || null, project_name: p ? p.project_name : null });
+    Object.assign(S.doc, { project_key: project.value || null, project_type: p ? p.project_type : null, project_name: p ? p.project_name : null });
+    S.sheet.expires_at = null;
+    changed();
+    renderHead();
+  });
+  org.addEventListener('change', () => {
+    S.sheet.org_code = org.value || null;
+    S.doc.org_code = org.value || null;
+    const x = c.committees.find((k) => k.code === org.value);
+    S.doc.org_name = x && x.name !== x.code ? x.name : null;
+    changed();
+    renderHead();
+  });
+  return { project, org };
+}
+
 function renderHead() {
   const d = S.doc;
-  document.title = 'Замечания: ' + d.file_name + ' — ГРАДДОК';
+  document.title = 'Замечания: ' + (S.sheet.title || d.file_name) + ' — ГРАДДОК';
   const project = [d.project_type, d.project_name].filter(Boolean).join(' · ') + (d.stage ? ', этап ' + d.stage : '');
   const no = el('input', { type: 'text', id: 'rm-no', value: S.sheet.letter_no || '', placeholder: 'номер письма', readonly: !S.canEdit });
   const date = el('input', { type: 'text', id: 'rm-date', value: fmtDate(S.sheet.letter_date), placeholder: 'ДД-ММ-ГГГГ',
     readonly: !S.canEdit, inputmode: 'numeric', maxlength: '10' });
   no.addEventListener('input', changed);
   date.addEventListener('input', () => { date.classList.toggle('bad', !!date.value && !parseDate(date.value)); if (parseDate(date.value)) changed(); });
+  const pick = d.own ? pickers() : null;
   $('rm-head').replaceChildren(
     el('h2', { class: 'rm-title' }, [
-      el('a', { href: '/file/' + d.id + '/' + encodeURIComponent(d.file_name || 'file'), target: '_blank', rel: 'noopener', title: 'Открыть письмо' },
+      el('a', { href: letterUrl(), target: '_blank', rel: 'noopener', title: 'Открыть письмо' },
         [el('span', { class: 'mdi mdi-file-document-outline' }), ' ', d.file_name])]),
+    ...sheetLine(),
     el('div', { class: 'rm-meta' }, [
-      el('span', {}, [el('span', { class: 'k', text: 'Проект' }), project || '—']),
-      el('span', {}, [el('span', { class: 'k', text: 'От кого' }), el('b', { text: d.org_code || '—' }), d.org_name ? ' ' + d.org_name : '']),
+      el('span', {}, [el('span', { class: 'k', text: 'Проект' }), d.own && S.canEdit ? pick.project : project || '—']),
+      el('span', {}, [el('span', { class: 'k', text: 'От кого' }), d.own && S.canEdit ? pick.org : el('b', { text: d.org_code || '—' }),
+        d.org_name ? ' ' + d.org_name : '']),
       el('span', {}, [el('span', { class: 'k', text: '№' }), no]),
       el('span', {}, [el('span', { class: 'k', text: 'Дата' }), date]),
     ]),
@@ -888,12 +969,19 @@ function renderTools() {
       title: 'Одна запись примечания сразу в отмеченные пункты: например, совещание по нескольким замечаниям' },
     [el('span', { class: 'mdi mdi-comment-plus-outline' }), el('span', { text: 'Запись в отмеченные' })]);
     entrySel.addEventListener('click', entryToPicked);
-    tools.push(add, entrySel, merge, delSel, rep, again);
+    const toSheet = el('button', { type: 'button', id: 'rm-tosheet', disabled: true,
+      title: 'Копия отмеченных пунктов с ответами, примечаниями и делами — отдельным листом со своим названием' },
+    [el('span', { class: 'mdi mdi-file-move-outline' }), el('span', { text: 'В новый лист' })]);
+    toSheet.addEventListener('click', () => newSheet(true));
+    const sib = el('button', { type: 'button', title: 'Ещё один лист этого письма, разобранного заново, — со своим названием' },
+      [el('span', { class: 'mdi mdi-file-plus-outline' }), 'Новый лист из этого письма']);
+    sib.addEventListener('click', () => newSheet(false));
+    tools.push(add, entrySel, merge, delSel, toSheet, rep, again, sib);
   }
   if (S.canDelete && S.canEdit) {
     const del = el('button', { type: 'button', class: 'danger' }, [el('span', { class: 'mdi mdi-delete-outline' }), 'Удалить лист']);
     del.addEventListener('click', async () => {
-      if (!confirm('Удалить лист ответов целиком? Письмо в каталоге останется.')) return;
+      if (!confirm(S.doc.own ? 'Удалить лист ответов целиком вместе с загруженным письмом?' : 'Удалить лист ответов целиком? Письмо в каталоге останется.')) return;
       await api('/api/remarks/' + sid, { method: 'DELETE' });
       S.dirty = false;
       location.href = '/';
@@ -915,6 +1003,9 @@ function load(data) {
     answer_images: x.answer_images || [], note_images: x.note_images || [], repeat: x.repeat || null,
     note_blocks: x.note_blocks || [], note_entries: x.note_entries || [], todos: x.todos || [] }));
   S.sending = data.sending || {};
+  S.siblings = data.siblings || [];
+  S.choices = data.choices;
+  S.workDays = data.work_days || 30;
   S.statuses = data.statuses;
   S.mayEdit = data.can_edit;
   S.canEdit = S.mayEdit && !!S.editing;      // reading by default; «Редактировать» switches it on
@@ -936,6 +1027,7 @@ function load(data) {
     S.user = meta.user || '';
     S.events = evs.events || [];
     S.eventKinds = evs.kinds || {};
+    S.canEvents = !!evs.can_edit;          // new events: «Исполнитель» and the admin; linking to one — everybody (08.12)
     load(data);
   } catch (err) { $('rm-head').textContent = 'Не открылся лист: ' + err.message; }
 })();

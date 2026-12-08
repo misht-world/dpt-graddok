@@ -654,7 +654,7 @@ function canAnswer() {
 function decisionBadge(d) {
   const plain = el('span', { class: 'badge ' + d.decision_kind, text: d.decision_label });
   const remarkable = ['negative', 'neutral'].includes(d.decision_kind);
-  if (!d.remarks && !(remarkable && canAnswer())) return plain;
+  if (!d.remarks && !(remarkable && state.meta && state.meta.role)) return plain;   // every user parses (08.12)
   const b = el('button', { type: 'button', class: 'badge badge-btn ' + d.decision_kind,
     title: d.remarks ? 'Открыть лист ответов на замечания' : 'Разобрать письмо на пункты и писать ответы' },
     [d.decision_label, el('span', { class: 'mdi ' + (d.remarks ? 'mdi-format-list-checks' : 'mdi-format-list-numbered') })]);

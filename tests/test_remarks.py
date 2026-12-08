@@ -6,6 +6,7 @@ import shutil
 import struct
 import zlib
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -59,14 +60,13 @@ def test_sheet_answers_pictures_word(env):
     with TestClient(app) as ivan, TestClient(app) as olga:
         ivan.post("/api/login", data={"login": "ivan@mail.ru", "password": "long-enough"})
         olga.post("/api/login", data={"login": "olga@mail.ru", "password": "long-enough"})
-        assert olga.post("/api/remarks", json={"doc_id": doc["id"]}).status_code == 403   # viewer reads only
         r = ivan.post("/api/remarks", json={"doc_id": doc["id"]}).json()
         sid = r["id"]
         assert r["created"] and r["count"] == 2
         assert ivan.post("/api/remarks", json={"doc_id": doc["id"]}).json() == {"id": sid, "created": False}
 
         sheet = olga.get(f"/api/remarks/{sid}").json()
-        assert not sheet["can_edit"] and [i["remark"] for i in sheet["items"]] == ["Нет расчёта.", "Рисунок нечитаем."]
+        assert sheet["can_edit"] and not sheet["can_delete"] and [i["remark"] for i in sheet["items"]] == ["Нет расчёта.", "Рисунок нечитаем."]
 
         pic = ivan.post("/api/remarks-images", files={"file": ("s.png", png(), "image/png")}).json()
         assert pic["type"] == "image/png"
@@ -80,7 +80,7 @@ def test_sheet_answers_pictures_word(env):
                                                    "items": items}).json()["version"]
         # someone else saved meanwhile: the old version is refused
         assert ivan.put(f"/api/remarks/{sid}", json={"version": sheet["sheet"]["updated_at"], "items": items}).status_code == 409
-        assert olga.put(f"/api/remarks/{sid}", json={"version": v, "items": items}).status_code == 403
+        v = olga.put(f"/api/remarks/{sid}", json={"version": v, "items": items}).json()["version"]   # every user edits (08.12)
         assert olga.get(f"/remarks-image/{pic['sha']}").content == png()
 
         docs = olga.get("/api/documents").json()["documents"]
@@ -385,3 +385,97 @@ def test_word_with_latest_notes(env):
     assert [p.text for p in full.paragraphs] == ["12-11-2026 — старое", "20-11-2026 — новое"]
     z = admin.get(f"/remarks-words?notes=2&ids={sid}")
     assert z.status_code == 200 and "%D0%BF%D0%BE%D1%81%D0%BB" in z.headers["content-disposition"]
+
+
+def test_own_letters_and_many_sheets(env):
+    """08.12: a viewer uploads a PDF of their own, several sheets of one letter, ticked items to a new sheet."""
+    admin, app = env
+    doc = next(d for d in admin.get("/api/documents").json()["documents"] if d["decision_id"] == "remarks")
+    project = admin.get("/api/meta").json()["projects"][0]["project_key"]
+    with TestClient(app) as olga:
+        olga.post("/api/login", data={"login": "olga@mail.ru", "password": "long-enough"})
+        assert olga.post("/api/remarks/upload", files={"file": ("a.docx", b"PK..", "application/pdf")}).status_code == 400
+        work = olga.post("/api/remarks/upload", files={"file": ("Письмо КТ.pdf", b"%PDF mine", "application/pdf")},
+                         data={"title": "Только по трассе"}).json()
+        named = olga.post("/api/remarks/upload", files={"file": ("Письмо КТ.pdf", b"%PDF mine", "application/pdf")},
+                          data={"title": "КТ для проекта", "project_key": project, "org_code": "КТ"}).json()
+        assert work["created"] and named["count"] == 2
+        listing = olga.get("/api/remarks").json()
+        own = {s["sheet_id"]: s for s in listing["sheets"] if s["own"]}
+        assert own[work["id"]]["expires_at"] and own[work["id"]]["title"] == "Только по трассе"
+        assert own[named["id"]]["expires_at"] is None and own[named["id"]]["doc"]["org_code"] == "КТ"
+        assert olga.get(f"/remarks/{work['id']}/letter/x.pdf").content == b"%PDF mine"
+        word = olga.get(f"/remarks/{work['id']}/word?notes=0")
+        assert "Только по трассе без прим.docx" in word.headers["content-disposition"].encode().decode() or \
+            "%D0%A2%D0%BE%D0%BB%D1%8C%D0%BA%D0%BE" in word.headers["content-disposition"]
+        # the uploaded sheets stay out of the letters and «Сроки»
+        assert not any(d.get("remarks") for d in olga.get("/api/documents").json()["documents"] if d["id"] != doc["id"])
+
+        # the catalog letter: the main sheet, then one more under its own title
+        main = olga.post("/api/remarks", json={"doc_id": doc["id"]}).json()["id"]
+        second = olga.post("/api/remarks", json={"doc_id": doc["id"], "new": True, "title": "Вторая таблица"}).json()["id"]
+        assert second != main
+        d = next(x for x in olga.get("/api/documents").json()["documents"] if x["id"] == doc["id"])
+        assert d["remarks"]["sheet_id"] == main
+        sheet = olga.get(f"/api/remarks/{main}").json()
+        assert sheet["sheet"]["main"] and [s["id"] for s in sheet["siblings"]] == [main, second]
+
+        # ticked items to a new sheet: answers and things to do go along
+        items = sheet["items"]
+        items[1].update(answer="Заменён.", todos=[{"t": "перерисовать", "ok": False}])
+        olga.put(f"/api/remarks/{main}", json={"version": sheet["sheet"]["updated_at"], "items": items})
+        assert olga.post(f"/api/remarks/{main}/split", json={"positions": [2]}).status_code == 400   # no title
+        part = olga.post(f"/api/remarks/{main}/split", json={"positions": [2], "title": "Рисунки"}).json()["id"]
+        got = olga.get(f"/api/remarks/{part}").json()
+        assert got["sheet"]["title"] == "Рисунки" and not got["sheet"]["main"]
+        assert [(i["pos"], i["remark"], i["answer"]) for i in got["items"]] == [(1, "Рисунок нечитаем.", "Заменён.")]
+        assert got["items"][0]["todos"][0]["t"] == "перерисовать"
+
+        # one more sheet of an uploaded letter: the same PDF, cut anew; same-file sheets are siblings
+        sib = olga.post(f"/api/remarks/{work['id']}/sibling", json={"title": "Ещё"}).json()["id"]
+        got = olga.get(f"/api/remarks/{sib}").json()
+        assert {work["id"], named["id"], sib} <= {x["id"] for x in got["siblings"]} and got["doc"]["own"]
+        assert got["choices"]["committees"] and olga.get(f"/api/remarks/{main}").json()["choices"] is None
+
+        # a project given later takes the sheet out of the working ones
+        v = olga.get(f"/api/remarks/{work['id']}").json()["sheet"]["updated_at"]
+        olga.put(f"/api/remarks/{work['id']}", json={"version": v, "project_key": project, "title": "Трасса"})
+        assert olga.get(f"/api/remarks/{work['id']}").json()["sheet"]["expires_at"] is None
+        assert olga.delete(f"/api/remarks/{work['id']}").status_code == 403
+        assert admin.delete(f"/api/remarks/{work['id']}").status_code == 200
+
+
+def test_working_sheets_expire(env):
+    admin, app = env
+    sid = admin.post("/api/remarks/upload", files={"file": ("w.pdf", b"%PDF old", "application/pdf")}).json()["id"]
+    # age the sheet by hand
+    listing = admin.get("/api/remarks").json()
+    assert any(s["sheet_id"] == sid for s in listing["sheets"])
+    db = Path(os.environ["DATA_DIR"]) / "index.db"
+    import sqlite3
+    with sqlite3.connect(db) as c:
+        c.execute("UPDATE remark_sheets SET created_at='2020-01-01T00:00:00+03:00' WHERE id=?", (sid,))
+    assert not any(s["sheet_id"] == sid for s in admin.get("/api/remarks").json()["sheets"])
+
+
+def test_old_sheets_table_is_rebuilt(tmp_path):
+    import sqlite3
+    import threading
+    conn = sqlite3.connect(tmp_path / "x.db")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE remark_sheets (id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL UNIQUE, letter_no TEXT NOT NULL DEFAULT '',
+            letter_date TEXT, text_ok INTEGER NOT NULL DEFAULT 1, board TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE remark_items (id INTEGER PRIMARY KEY, sheet_id INTEGER NOT NULL REFERENCES remark_sheets(id) ON DELETE CASCADE,
+            pos INTEGER NOT NULL, remark TEXT NOT NULL DEFAULT '', answer TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'work', answer_images TEXT NOT NULL DEFAULT '[]', note_images TEXT NOT NULL DEFAULT '[]');
+        INSERT INTO remark_sheets VALUES (5, 42, '01-1/26', '2026-11-01', 1, '', '2026-11-02', '2026-11-03');
+        INSERT INTO remark_items(sheet_id,pos,remark) VALUES (5, 1, 'Нет расчёта.');
+    """)
+    store = remarks_mod.Remarks(conn, threading.RLock())
+    assert store.sheet(5)["letter_no"] == "01-1/26" and store.items(5)[0]["remark"] == "Нет расчёта."
+    store.create(42, {"number": "", "text_ok": True, "items": ["x"]}, None, "Вторая")
+    assert store.sheet_for_doc(42)["id"] == 5 and len(store.siblings(store.sheet(5))) == 2
+    assert "REFERENCES remark_sheets(id)" in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name='remark_items'").fetchone()[0]
